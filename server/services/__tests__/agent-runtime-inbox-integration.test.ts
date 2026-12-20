@@ -6,10 +6,12 @@ import {
 	backgroundTasks,
 	fileChangeExecutionSegments,
 	narratorBufferedMessages,
+	narratorCommunicationNodes,
 	narratorMessageRefs,
 	narratorMessages,
 	narrators,
 	narratorToolCalls,
+	users,
 } from "../../db/schema";
 import * as workerRead from "../../db/worker-read";
 import { projectMessageSenderText } from "../../lib/agent/sender-projection";
@@ -50,7 +52,9 @@ mock.module("../../lib/agent", () => ({
 const inbox = await import("../agent-runtime/inbox");
 const { activeNarrators } = await import("../narrator-session-state");
 const { tryClaimExecution, getExecutionOwner } = await import("../agent-runtime/ownership");
-const { createAgentMessageDelivery } = await import("../agent-message-delivery");
+const { createAgentMessageDelivery, agentMessageDeliveryBody } = await import(
+	"../agent-message-delivery"
+);
 const { pushParentInboundMessage } = await import("../parent-inbound-queue");
 const { drainPendingInjections, projectPendingInjection } = await import(
 	"../parent-injection-queue"
@@ -134,10 +138,21 @@ beforeEach(async () => {
 	cleanDb(sqlite);
 	await backgroundOccupancyStore.start();
 	failBroadcast = false;
+	// Only the sending session gains a real actor; recipient anonymous/unknown identity tests stay intact.
+	db.insert(users)
+		.values({
+			id: "inbox-sender-owner",
+			username: "inbox-sender-owner",
+			role: "admin",
+			passwordHash: "test",
+			createdAt: time,
+		})
+		.run();
 	for (const id of ["parent", "child", "sender"])
 		db.insert(narrators)
 			.values({
 				id,
+				ownerUserId: id === "sender" ? "inbox-sender-owner" : null,
 				type: id === "parent" ? "primary" : "subagent",
 				variant: id === "parent" ? "primary" : "subagent:general",
 				parentNarratorId: id === "parent" ? null : "parent",
@@ -146,6 +161,15 @@ beforeEach(async () => {
 					id === "parent" ? null : delegationRegistration("parent", "general"),
 				createdAt: time,
 				updatedAt: time,
+			})
+			.run();
+	for (const id of ["parent", "child", "sender"])
+		db.insert(narratorCommunicationNodes)
+			.values({
+				narratorId: id,
+				parentNarratorId: id === "parent" ? null : "parent",
+				originalParentNarratorId: id === "parent" ? null : "parent",
+				version: 1,
 			})
 			.run();
 	backgroundOccupancyStore.refreshNarrators(["parent", "child", "sender"]);
@@ -239,12 +263,7 @@ function childSession(currentUserId?: string | null) {
 }
 /** The one consumer a running pass uses at its tool boundary, as the run's owner. */
 function consume(session = childSession()) {
-	return inbox.withInboxOwner("child", () =>
-		drainInjectionsIntoHistory(session, "en", {
-			parentNarratorId: "parent",
-			parentToolUseId: "origin",
-		}),
-	);
+	return inbox.withInboxOwner("child", () => drainInjectionsIntoHistory(session, "en", true));
 }
 function state(id: string) {
 	return db
@@ -364,7 +383,7 @@ async function observeRunStarts() {
 	});
 	const spy = spyOn(runModule, "startNarratorRun").mockImplementation(async (request) => {
 		calls.push({ ...request, sessionUser: request.active?._currentUserId });
-		return { started: true, foreground: idle, terminal: idle, completion: idle };
+		return { started: true, terminal: idle, completion: idle };
 	});
 	return { calls, restore: () => spy.mockRestore() };
 }
@@ -383,16 +402,37 @@ test("an eligible queue wake starts the session's ordinary run; the Send changes
 		})
 		.where(eq(narrators.id, "child"))
 		.run();
-	await inbox.enqueueInboxAgent(value, value.text, { createdBy: null, userId: null });
+	const accepted = await inbox.enqueueInboxAgent(value, value.text, {
+		createdBy: null,
+		userId: null,
+	});
 	const runs = await observeRunStarts();
 	try {
 		expect(await inbox.wakeInboxIfEligible("child")).toBe(true);
-		// The message is already in history; the run starts with no new relationships
-		// and does not execute as the sender.
+		// Starting the run does not consume anything; its first real drain adopts the receipt.
+		// The run starts with no new relationships and does not execute as the sender.
 		expect(runs.calls).toHaveLength(1);
 		expect(runs.calls[0]).toMatchObject({ narratorId: "child", text: "" });
 		expect(runs.calls[0].binding).toBeUndefined();
 		expect(runs.calls[0].principal).toBeNull();
+		expect(runs.calls[0].inboxWake).toBe(true);
+		expect(state(accepted.delivery.id)?.state).toBe("queued");
+		const owner = required(tryClaimExecution("child", "run"));
+		try {
+			expect(
+				await session.drainAndPersistPendingInjections(required(activeNarrators.get("child"))),
+			).toContain("queued followup");
+		} finally {
+			owner.release();
+		}
+		expect(state(accepted.delivery.id)?.state).toBe("materialized");
+		expect(
+			childMessages().find((message) => message.id === value.recipientMessageId)?.contentJson[0],
+		).toMatchObject({
+			type: "system_injection",
+			source: "subagent_message",
+			body: agentMessageDeliveryBody(value),
+		});
 		expect(
 			childMessages().some((message) => message.contentText?.includes("queued followup")),
 		).toBe(true);
@@ -597,6 +637,33 @@ test("parent/team/child producers persist into the same mailbox, read projection
 	teamOwner.release();
 });
 
+test("TeamStatus ordinary send replays navigation without waking the same queued receipt again", async () => {
+	const value = delivery("child", "team note");
+	const message = {
+		delivery: value,
+		fromId: "sender",
+		fromTitle: "Sender",
+		fromType: "general",
+		text: value.text,
+		timestamp: time,
+		isBroadcast: false,
+		fromToolUseId: value.fromToolUseId,
+		fromToolCallBinding: value.senderToolCallBinding,
+	};
+	const wake = spyOn(inbox, "wakeInboxIfEligible").mockResolvedValue(false);
+	try {
+		const first = await deliverTeamMessage("child", message, "parent");
+		expect(wake).toHaveBeenCalledTimes(1);
+		expect(await deliverTeamMessage("child", message, "parent")).toBe(first);
+		db.update(narrators).set({ lastStopReason: "error" }).where(eq(narrators.id, "child")).run();
+		expect(await deliverTeamMessage("child", message, "parent")).toBe(first);
+		expect(wake).toHaveBeenCalledTimes(1);
+		expect(await inbox.listInboxRows("child", ["agent_message"])).toHaveLength(1);
+	} finally {
+		wake.mockRestore();
+	}
+});
+
 test("broadcast-only inbox never authorizes a wake, regardless of persisted recipient status", async () => {
 	for (const status of ["idle", "working", "waiting"] as const) {
 		for (const id of ["parent", "child"]) {
@@ -754,7 +821,6 @@ test("parent real delivery commits history/ref/materialization together and keep
 				mailboxClaim: inbox.inboxClaim(row),
 				recipientMessageId: required(row.recipientMessageId),
 			},
-			undefined,
 			(part) => deliveredParts.push(part),
 		);
 		expect(deliveredParts).toEqual([
@@ -859,7 +925,7 @@ test("tool-boundary drain parts are the durable buffered input and replay as suc
 	]);
 	expect(projected.parts.map((part) => part.text).join("\n\n")).toBe(projected.text);
 	expect(projected.parts[0]?.messageId).not.toBe(accepted.id);
-	expect(userMessage.parentToolUseId).toBe("origin");
+	expect(userMessage.parentToolUseId).toBeNull();
 	expect(state(accepted.id)?.adoptedAt).toBeNull();
 
 	const { settings } = await import("../../lib/settings");
@@ -893,7 +959,7 @@ test("tool-boundary drain parts are the durable buffered input and replay as suc
 	}
 });
 
-test("completion outbox notices share the ordered consumer and restore only bounded immutable result", async () => {
+test("retired completion notices do not inject results or block explicit Send", async () => {
 	const first = delivery("child", "report before completion");
 	await pushAgentMessage("child", first.text, { delivery: first });
 	const store = createPublicationOutbox(db);
@@ -922,16 +988,11 @@ test("completion outbox notices share the ordered consumer and restore only boun
 	});
 	store.transferNext("child", "agent");
 	const rows = await inbox.listInboxRows("child");
-	expect(rows.map((r) => r.kind)).toEqual(["agent_message", "task_notice"]);
-	const notice = projectPendingInjection(required(rows[1]));
-	if (notice.kind !== "bg_agent") throw new Error("wrong notice projection");
-	expect(notice.task.result?.length).toBe(12000);
-	expect(notice.task.resultTruncated).toBe(true);
+	expect(rows.map((r) => r.kind)).toEqual(["agent_message"]);
 	await consume();
-	await consume();
-	expect(childMessages()).toHaveLength(2);
+	expect(childMessages()).toHaveLength(1);
+	expect(childMessages()[0]?.contentText).toContain(first.text);
 	expect(await inbox.listInboxRows("child")).toHaveLength(0);
-	expect(childMessages()[1]?.parentToolUseId).toBe("origin");
 });
 
 test("accepted maximum Send body is stored once and a new clone provenance cannot send", async () => {
@@ -988,48 +1049,6 @@ test("failed agent payloads still fill their quota without preventing user accep
 	owner?.release();
 });
 
-test("real parent after-tools notice callback is the adoption boundary, including after WS failure", async () => {
-	const store = createPublicationOutbox(db);
-	const run = {
-		producerKind: "agent" as const,
-		taskId: "sender",
-		recipientId: "parent",
-		logicalRunId: "adoption-notice",
-	};
-	store.reserveRunSlots(run);
-	store.commitIntent({
-		...run,
-		eventKind: "completed",
-		summary: "ready",
-		resultRef: "narrator:sender:adoption-notice",
-	});
-	store.transferNext("parent", "agent");
-	const row = required((await inbox.listInboxRows("parent"))[0]);
-	failBroadcast = true;
-	const projected = await drainInjectionsIntoHistory(
-		{
-			narratorId: "parent",
-			_todoReminderCompletedToolCount: 0,
-			_tasksReminderInterval: -1,
-			_fenceInterval: -1,
-		} as Parameters<typeof drainInjectionsIntoHistory>[0],
-		"en",
-	);
-	failBroadcast = false;
-	expect(projected.text).toContain("This notice could not load the result.");
-	expect(projected.text).toContain("Watch(");
-	expect(projected.text).not.toContain("Await(");
-	expect(projected.parts).toEqual([
-		{ text: projected.text, messageId: required(state(row.id)?.currentMessageId) },
-	]);
-	expect(projected.parts.map((part) => part.text).join("\n\n")).toBe(projected.text);
-	expect(state(row.id)).toMatchObject({ state: "materialized", adoptedAt: null });
-	await projected.onConsumed();
-	await new Promise<void>((resolve) => setImmediate(resolve));
-	expect(state(row.id)?.adoptedAt).not.toBeNull();
-	expect(state(row.id)?.adoptedRevision).toBe(1);
-});
-
 test("after-tools parts keep equal Send bodies as distinct ordered durable messages", async () => {
 	const first = delivery("parent", "identical reports");
 	const second = delivery("parent", "identical reports");
@@ -1075,10 +1094,7 @@ for (const narratorId of ["parent", "child"] as const) {
 			taskSummary: null,
 			timestamp: time,
 		});
-		const subagent =
-			narratorId === "child"
-				? { parentNarratorId: "parent", parentToolUseId: "origin" }
-				: undefined;
+		const subagent = narratorId === "child";
 		const projected = await drainInjectionsIntoHistory(
 			{
 				narratorId,
@@ -1104,7 +1120,7 @@ for (const narratorId of ["parent", "child"] as const) {
 			);
 			message.contentJson = readTestMessageContent(sqlite, message.id);
 			expect(message.narratorId).toBe(narratorId);
-			expect(message.parentToolUseId).toBe(subagent?.parentToolUseId ?? null);
+			expect(message.parentToolUseId).toBeNull();
 			expect(part.text).toBe(projectMessageSenderText(message, message.contentText ?? ""));
 			return (message.contentJson as Array<{ type: string; source?: string }>).find(
 				(block) => block.type === "system_injection",
@@ -1239,112 +1255,6 @@ for (const kind of ["bg_agent", "bg_bash"] as const) {
 	}
 }
 
-test("immutable bounded notice snapshot ignores later edits and never parses oversized originals", async () => {
-	const store = createPublicationOutbox(db);
-	const run = {
-		producerKind: "agent" as const,
-		taskId: "sender",
-		recipientId: "parent",
-		logicalRunId: "snapshot-run",
-	};
-	store.reserveRunSlots(run);
-	db.insert(narratorMessages)
-		.values({
-			id: "bounded-snapshot",
-			narratorId: "sender",
-			role: "disp",
-			contentText: "edited result",
-			contentJson: [{ type: "text", text: "edited result" }],
-			originalContentJson: [{ type: "text", text: "original result" }],
-			createdAt: time,
-		})
-		.run();
-	store.commitIntent({
-		...run,
-		eventKind: "completed",
-		summary: "safe summary",
-		resultRef: "message-original:bounded-snapshot",
-	});
-	store.transferNext("parent", "agent");
-	const row = (await inbox.listInboxRows("parent"))[0];
-	if (!row) throw new Error("missing notice");
-	let projected = projectPendingInjection(row);
-	if (projected.kind !== "bg_agent") throw new Error("wrong kind");
-	expect(projected.task.result).toBe("original result");
-	for (const mode of ["busy", "idle"] as const) {
-		const text = await deliverPendingInjection("parent", "en", mode, "none", projected);
-		expect(text).toContain("Result:\noriginal result");
-		expect(text).not.toContain("Watch(");
-	}
-
-	db.update(narratorMessages)
-		.set({ originalContentJson: [{ type: "text", text: "x".repeat(100000) }] })
-		.where(eq(narratorMessages.id, "bounded-snapshot"))
-		.run();
-	projected = projectPendingInjection(row);
-	if (projected.kind !== "bg_agent") throw new Error("wrong kind");
-	expect(projected.task.result).toBeUndefined();
-	expect(projected.task.resultPreview).toBe("safe summary");
-});
-
-test("Await-revoked terminal claim is a benign empty projection and does not block following Send", async () => {
-	const store = createPublicationOutbox(db);
-	const run = {
-		producerKind: "agent" as const,
-		taskId: "sender",
-		recipientId: "parent",
-		logicalRunId: "await-revoked",
-	};
-	store.reserveRunSlots(run);
-	store.commitIntent({
-		...run,
-		eventKind: "completed",
-		summary: "duplicate terminal",
-		resultRef: "narrator:sender:await-revoked",
-	});
-	store.transferNext("parent", "agent");
-	await inbox.withInboxOwner("parent", async () => {
-		const row = required(await inbox.claimInboxHead("parent", () => true));
-		const projected = {
-			...projectPendingInjection(row),
-			mailboxClaim: inbox.inboxClaim(row),
-			recipientMessageId: row.recipientMessageId ?? undefined,
-		};
-		store.consumeAwaitedTerminal(run);
-		const deliveredParts: Array<{ text: string; messageId?: string }> = [];
-		expect(
-			await deliverPendingInjection(
-				"parent",
-				"en",
-				"busy",
-				"onNextTurn",
-				projected,
-				undefined,
-				(part) => deliveredParts.push(part),
-			),
-		).toBe("");
-		expect(deliveredParts).toEqual([{ text: "", messageId: undefined }]);
-		expect(state(row.id)?.state).toBe("cancelled");
-		expect(
-			db
-				.select()
-				.from(narratorMessageRefs)
-				.where(eq(narratorMessageRefs.narratorId, "parent"))
-				.all(),
-		).toHaveLength(0);
-		const next = delivery("parent", "following Send is retained");
-		await inbox.enqueueInboxAgent(next, next.text, { channel: "parent" });
-		const send = required(await inbox.claimInboxHead("parent", () => true));
-		const text = await deliverPendingInjection("parent", "en", "busy", "onNextTurn", {
-			...projectPendingInjection(send),
-			mailboxClaim: inbox.inboxClaim(send),
-			recipientMessageId: send.recipientMessageId ?? undefined,
-		});
-		expect(text).toContain("following Send is retained");
-		expect(state(send.id)?.state).toBe("materialized");
-	});
-});
-
 test("late claim callback cannot materialize after shared owner replacement", async () => {
 	const d = delivery("parent");
 	await inbox.enqueueInboxAgent(d, d.text, { channel: "parent" });
@@ -1470,7 +1380,6 @@ for (const shape of ["delegated", "unrelated"] as const) {
 				locale: "en",
 				text: "initial turn",
 				principal: null,
-				deliver: false,
 			});
 			expect(handle.started).toBe(true);
 			await handle.terminal;

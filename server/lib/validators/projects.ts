@@ -1,3 +1,4 @@
+import { teamBaseBranchSchema } from "@shared/project-team-draft";
 import {
 	TEAM_EXCLUSIVE_PATH_MAX_LENGTH,
 	TEAM_EXCLUSIVE_PATHS_MAX,
@@ -26,6 +27,14 @@ export const createProjectSchema = z.object({
 	clonePassword: z.string().max(200).optional(),
 });
 
+/** `POST /api/projects/resolve-directory` (see `shared/project-directory.ts`). */
+export const resolveProjectDirectorySchema = z
+	.object({
+		cwd: z.string().trim().min(1).max(4096),
+		create: z.boolean().default(false),
+	})
+	.strict();
+
 /**
  * One exclusive path glob: relative to the repository root, `/` separators, no `..` segment and
  * no leading `/` (e.g. `drizzle/**`, `server/db/schema.ts`).
@@ -49,6 +58,11 @@ const exclusivePathGlobSchema = z
 		const relative = glob.replace(/^(\.\/)+/, "");
 		return relative.endsWith("/") ? `${relative.replace(/\/+$/, "")}/**` : relative;
 	})
+	// `dir/` stored as `dir/**` stays within the limit (a longer glob would never be read back).
+	.refine(
+		(glob) => glob.length <= TEAM_EXCLUSIVE_PATH_MAX_LENGTH,
+		`An exclusive path is at most ${TEAM_EXCLUSIVE_PATH_MAX_LENGTH} characters`,
+	)
 	// Only `*` / `**` segments (`*`, `**`, `**` then `*`, …) would lock every change of the project.
 	.refine(
 		(glob) => glob.split("/").some((segment) => segment.length > 0 && !/^\*+$/.test(segment)),
@@ -57,7 +71,25 @@ const exclusivePathGlobSchema = z
 
 export const teamProjectSettingsSchema = z
 	.object({
-		exclusivePaths: z.array(exclusivePathGlobSchema).max(TEAM_EXCLUSIVE_PATHS_MAX).optional(),
+		/** Each glob is one lock with its own holder (Q4), so the list is short. */
+		exclusivePaths: z
+			.array(exclusivePathGlobSchema)
+			.max(
+				TEAM_EXCLUSIVE_PATHS_MAX,
+				`At most ${TEAM_EXCLUSIVE_PATHS_MAX} exclusive paths: each is one lock with its own holder, so list only the few places that need one`,
+			)
+			.refine((globs) => new Set(globs).size === globs.length, "Each exclusive path is listed once")
+			.optional(),
+		/**
+		 * The old default work start of the project's teams (removed in P3b: work starts from the
+		 * base's current commit). Still accepted so an old client gets no 400; the route drops it.
+		 */
+		workStart: z.unknown().optional(),
+		/**
+		 * The GitHub repository once confirmed for the server's own pull requests (removed). Still
+		 * accepted so an old client that sends back the `teams` it read gets no 400; the route drops it.
+		 */
+		github: z.unknown().optional(),
 	})
 	.strict()
 	.refine(
@@ -90,7 +122,8 @@ export const updateProjectSchema = z.object({
 	description: z.string().max(2000).optional(),
 	gitPath: z.string().trim().min(1).max(4096).optional(),
 	status: z.enum(["active", "archived"]).optional(),
-	defaultBranch: gitBranchName.optional(),
+	/** New teams' base branch: the same rules as a team's own (`teamBaseBranchSchema`). */
+	defaultBranch: teamBaseBranchSchema.optional(),
 	chapterSettings: projectChapterSettingsSchema.optional(),
 });
 
@@ -119,4 +152,11 @@ export const projectMembersSchema = z.object({
 export const projectTransferOwnerSchema = z.object({
 	/** null hands the project back to "no owner" (admin-managed). */
 	userId: z.string().min(1).max(128).nullable(),
+});
+
+/** The project page's session list (R2): which tab, a keyset cursor, a page size. */
+export const projectSessionsQuerySchema = z.object({
+	view: z.enum(["active", "all", "mine"]).default("active"),
+	cursor: z.string().max(512).optional(),
+	limit: z.coerce.number().int().min(1).max(100).default(30),
 });

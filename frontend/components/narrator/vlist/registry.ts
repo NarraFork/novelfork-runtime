@@ -37,11 +37,13 @@ import {
 	resolveReasoningForm,
 } from "./measure/measure-reasoning";
 import { measureReviewCard } from "./measure/measure-review-card";
+import { measureRoundGroup } from "./measure/measure-round-group";
 import { measureSubagentCard } from "./measure/measure-subagent";
 import { measureSubagentRecovery } from "./measure/measure-subagent-recovery";
 import { measureKnowledgeHint } from "./measure/measure-system-list";
 import { measureSystemSimpleCard } from "./measure/measure-system-simple";
 import { measureSystemTextCard } from "./measure/measure-system-text";
+import { measureTeamChip, measureTeamEvent } from "./measure/measure-team-row";
 import { measureToolCall, measureToolCallGroup } from "./measure/measure-tool-call";
 import {
 	measureActivityTrace,
@@ -191,7 +193,7 @@ export const VLIST_REGISTRY: Record<VListElementKind, VListMeasureEntry> = {
 		kind: "subagent-recovery",
 		label: "Subagent recovery card",
 		lodSensitive: false,
-		measure: (d, w, l, o) => measureSubagentRecovery(d as AnyData, w, l, o as AnyData),
+		measure: (d, w, l) => measureSubagentRecovery(d as AnyData, w, l),
 	},
 	"auxiliary-content": {
 		kind: "auxiliary-content",
@@ -274,6 +276,28 @@ export const VLIST_REGISTRY: Record<VListElementKind, VListMeasureEntry> = {
 		label: "Turn token/cost usage line",
 		lodSensitive: false,
 		measure: (d, w, l) => measureTurnUsage(d as AnyData, w, l),
+	},
+	"round-group": {
+		kind: "round-group",
+		label: "Completed-round fold bar",
+		// The element only EXISTS below L6 (L6 is the "no round folding" level), so its
+		// measured height does not vary with the level — the gate lives in the composer.
+		lodSensitive: false,
+		// `opts.open` selects header-only vs expanded. The expanded height comes from the
+		// render layer's measurement (`round-fold-heights.ts`), never from here.
+		measure: (d, w, l, o) => measureRoundGroup(d as AnyData, w, l, o as AnyData),
+	},
+	"team-chip": {
+		kind: "team-chip",
+		label: "Team chip (team page coordinator conversation)",
+		lodSensitive: false,
+		measure: (d, w, _l, o) => measureTeamChip(d as AnyData, w, o as AnyData),
+	},
+	"team-event": {
+		kind: "team-event",
+		label: "Team event divider (team page coordinator conversation)",
+		lodSensitive: false,
+		measure: (d, w) => measureTeamEvent(d as AnyData, w),
 	},
 };
 

@@ -12,6 +12,9 @@
 
 // ── P1: teams ────────────────────────────────────────────────────────────────
 
+/** The coordinator trait lives in a leaf module the DB read worker may import. */
+export { hasTeamTrait, TEAM_TRAIT } from "./team-trait";
+
 export const TEAM_STATUSES = ["active", "archived"] as const;
 export type TeamStatus = (typeof TEAM_STATUSES)[number];
 
@@ -21,52 +24,46 @@ export const TEAM_BRIEF_MAX_BYTES = 4 * 1024;
 export const TEAM_SETTINGS_MAX_BYTES = 16 * 1024;
 /** Longest team name accepted at creation (the narrator title). */
 export const TEAM_NAME_MAX_LENGTH = 120;
+
+/**
+ * Injection sources of the notes a session gets when it is upgraded to a team or its team is
+ * disbanded (`server/services/teams/team-conversion.ts`). Written with `schedule: "none"`: they
+ * inform the session and never hand it the next turn (`shared/continue-tail.ts`).
+ */
+export const TEAM_UPGRADE_NOTE_SOURCE = "team_upgrade";
+export const TEAM_DISBAND_NOTE_SOURCE = "team_disband";
 /** Longest base branch name accepted. */
 export const TEAM_BRANCH_MAX_LENGTH = 200;
 
 /**
- * Suggested limits for the coordinator's own work (plan §二.2, decision T4: all soft — never
- * refused or truncated; P2 appends a reminder to the tool result when one is exceeded).
+ * Keys of team settings that were removed: the coordinator's suggested limits (P5),
+ * `mergeNeedsPerson` (agents merge with git or gh) and `workStart` (P3b: work starts from the
+ * base's current commit, and the coordinator fetches origin itself). An old client may still send
+ * them, so they are accepted and dropped; stored copies are left out of what is read and removed on
+ * the next settings write.
  */
-export interface CoordinatorLimits {
-	/** Lines changed by one Edit/Write (the larger of old and new text). */
-	editLines: number;
-	/** Lines of one newly created file. */
-	newFileLines: number;
-	/** Files changed in one turn. */
-	filesPerTurn: number;
-	/** Lines returned by one Read. */
-	readLines: number;
-	/** Lines returned by one Grep/Glob. */
-	searchLines: number;
-	/** Bytes of one Bash output. */
-	bashOutputBytes: number;
-	/** Context usage share (percent) above which the team status suggests compacting. */
-	contextPercent: number;
-}
+export const TEAM_REMOVED_SETTINGS = [
+	"coordinatorLimits",
+	"mergeNeedsPerson",
+	"workStart",
+] as const;
 
-export const DEFAULT_COORDINATOR_LIMITS: Readonly<CoordinatorLimits> = Object.freeze({
-	editLines: 30,
-	newFileLines: 60,
-	filesPerTurn: 3,
-	readLines: 300,
-	searchLines: 100,
-	bashOutputBytes: 8 * 1024,
-	contextPercent: 60,
-});
-
-/** Team-level settings. Every field is optional; absent means the default. */
+/**
+ * Team-level settings. No setting is read now; the removed keys
+ * ({@link TEAM_REMOVED_SETTINGS}) are only accepted from old clients and dropped.
+ */
 export interface TeamSettings {
-	/** Overrides of {@link DEFAULT_COORDINATOR_LIMITS}. */
-	coordinatorLimits?: Partial<CoordinatorLimits>;
-	/** When true, merging back to the base waits for a person (decision T7's opt-out). */
-	mergeNeedsPerson?: boolean;
+	coordinatorLimits?: unknown;
+	mergeNeedsPerson?: unknown;
+	workStart?: unknown;
 }
 
-/** The effective coordinator limits of a team. */
-export function effectiveCoordinatorLimits(settings: TeamSettings | null | undefined) {
-	return { ...DEFAULT_COORDINATOR_LIMITS, ...(settings?.coordinatorLimits ?? {}) };
-}
+/**
+ * A change to a team's settings (`PATCH …/teams/:teamId`): only the keys given change, merged on
+ * the server into what is stored; `null` removes a key. So two people changing different settings
+ * at once never overwrite each other.
+ */
+export type TeamSettingsPatch = { [K in keyof TeamSettings]?: TeamSettings[K] | null };
 
 /** What the caller may do with a team: write = member, read = onlooker. */
 export type TeamAccess = "read" | "write";
@@ -126,37 +123,30 @@ export const TEAM_EVENT_DETAIL_MAX_BYTES = 8 * 1024;
 export const TEAM_EVENT_ACTOR_KINDS = ["person", "agent", "system"] as const;
 export type TeamEventActorKind = (typeof TEAM_EVENT_ACTOR_KINDS)[number];
 
-/** Team-level event kinds recorded by P1. Later PRs add their own. */
+/** Team-level event kinds recorded by P1 (decisions aside). Later PRs add their own. */
+export const TEAM_LEVEL_EVENT_KINDS = [
+	"team.created",
+	"team.brief",
+	"team.settings",
+	"team.archived",
+	"team.unarchived",
+] as const;
 export type TeamEventKind =
-	| "team.created"
-	| "team.brief"
-	| "team.settings"
-	| "team.archived"
-	| "team.unarchived"
-	| CoordinatorOverrunEventKind
+	| (typeof TEAM_LEVEL_EVENT_KINDS)[number]
 	| typeof TEAM_DECISION_EVENT_KIND;
 
-// ── P2: coordinator reminders and team status ────────────────────────────────
-
-/** The per-call limits a coordinator's tool call can go over (context use is a status note). */
-export const COORDINATOR_OVERRUN_KINDS = [
-	"editLines",
-	"newFileLines",
-	"filesPerTurn",
-	"readLines",
-	"searchLines",
-	"bashOutputBytes",
-] as const;
-export type CoordinatorOverrunKind = (typeof COORDINATOR_OVERRUN_KINDS)[number];
-
-/** Event kind prefix of a recorded overrun: `coordinator.overrun.<CoordinatorOverrunKind>`. */
-export const COORDINATOR_OVERRUN_EVENT_PREFIX = "coordinator.overrun.";
-export type CoordinatorOverrunEventKind =
-	`${typeof COORDINATOR_OVERRUN_EVENT_PREFIX}${CoordinatorOverrunKind}`;
+// ── P2: team status ─────────────────────────────────────────────────────────
 
 /**
- * A decision the coordinator took on people's behalf (plan §二.14 "决定替人做了要说"), with
- * `detail_json.summary`. The team status lists the latest few; P3's Team tool writes them.
+ * Event kind prefix of an old coordinator limit overrun (`coordinator.overrun.<kind>`, P2). P5
+ * removed the limits: nothing writes these now, but old rows stay in the activity feed.
+ */
+export const COORDINATOR_OVERRUN_EVENT_PREFIX = "coordinator.overrun.";
+
+/**
+ * A decision the coordinator took on people's behalf, with `detail_json.summary`. P6a removed the
+ * Team `decision` action (the coordinator says it in its report): nothing writes these now, but
+ * old rows stay readable in the activity feed.
  */
 export const TEAM_DECISION_EVENT_KIND = "team.decision";
 
@@ -168,20 +158,29 @@ export const TEAM_STATUS_CADENCE_MS = 10 * 60_000;
 // ── P3: work item lifecycle ──────────────────────────────────────────────────
 
 /**
- * The coordinator's `Team` tool actions (plan §二.4). PR, CI and integration actions
- * (`integrate`, `pr.*`, `merge.local`) are deferred with the hosting and integration PRs.
+ * The coordinator's `Team` tool actions (plan §二.4). Merging is the agents' (P1a): the
+ * coordinator or a worker merges with git / gh and reports it with `work.merged`, which the
+ * server checks against the base and records.
  */
 export const TEAM_TOOL_ACTIONS = [
 	"work.list",
 	"work.create",
 	"work.review",
 	"work.ready",
-	"work.sync",
 	"work.cancel",
+	/** D: replace a queued item's dependencies (`dependsOn`). */
+	"work.update",
+	/** P1a: record that an agent merged the item (its commit is checked to be in the base). */
+	"work.merged",
+	/** Q4: give one exclusive path's lock to a running member of the team (or transfer it). */
+	"lock.assign",
+	/** Q4: release one exclusive path's lock this team holds. */
+	"lock.release",
+	/** Q4: list the project's exclusive paths and who holds each. */
+	"lock.status",
 	"brief",
 	"checkin",
 	"cleanup",
-	"decision",
 ] as const;
 export type TeamToolAction = (typeof TEAM_TOOL_ACTIONS)[number];
 
@@ -197,26 +196,60 @@ export const TEAM_DEFAULT_WORK_KIND = "change";
 
 /** Longest work item title. */
 export const TEAM_WORK_TITLE_MAX_LENGTH = 200;
-/** Text budget (UTF-8 bytes) of a decision recorded on people's behalf. */
-export const TEAM_DECISION_MAX_BYTES = 2 * 1024;
+/** Longest branch hint (English words naming a work item's branch) `work.create` takes. */
+export const TEAM_WORK_BRANCH_HINT_MAX_LENGTH = 80;
 /** Bounds of a check-in delay in minutes: at least five minutes, at most one day. */
 export const TEAM_CHECKIN_MIN_MINUTES = 5;
 export const TEAM_CHECKIN_MAX_MINUTES = 24 * 60;
 /** Most work items one `work.list` returns (open ones first). */
 export const TEAM_WORK_LIST_LIMIT = 30;
 
-/** Work item and team events written by P3, each with its person or agent. */
-export type TeamWorkEventKind =
-	| "work.created"
-	| "work.started"
-	| "work.start_failed"
-	| "work.review"
-	| "work.ready"
-	| "work.sync"
-	| "work.cancelled"
-	| "work.cleanup"
-	| "team.checkin"
-	| typeof TEAM_DECISION_EVENT_KIND;
+/**
+ * Work item and team events written by P3, each with its person or agent. A runtime list so the
+ * activity feed can prove every kind has its own wording.
+ */
+export const TEAM_WORK_EVENT_KINDS = [
+	"work.created",
+	"work.started",
+	"work.start_failed",
+	"work.review",
+	"work.ready",
+	"work.cancelled",
+	"work.cleanup",
+	"team.checkin",
+	// P6a removed the Team `work.sync` and `decision` actions and the panels' return: the three
+	// kinds below are no longer written, and kept so old rows read.
+	/** A base sync handed to the item's worker. */
+	"work.sync",
+	TEAM_DECISION_EVENT_KIND,
+	/** R: a person sent the item back with a reason (`TEAM_WORK_RETURNED_EVENT_KIND`). */
+	"work.returned",
+	/** D: the coordinator set or replaced an item's dependencies. */
+	"work.dependencies_changed",
+	/** P3a: the coordinator moved an unfinished item to another base (the record only). */
+	"work.base_changed",
+	/** D: the last dependency of a queued item merged; the coordinator was told it can start. */
+	"work.unblocked",
+	// The server's own merge (M) and pull requests (G) are gone (merging is the agents', recorded
+	// with work.merged): the kinds below are no longer written, and kept so old rows read.
+	/** M: a member asked to merge the item (or to fast-forward a prepared merge). */
+	"work.merge_requested",
+	/** M: the merge did not happen (conflicts, the base or the branch moved, a refusal). */
+	"work.merge_failed",
+	/** M: the merge commit is ready, but the base is checked out: a person fast-forwards it. */
+	"work.merge_prepared",
+	/** G: the item's head was pushed to its branch on GitHub (a new or moved branch only). */
+	"work.pr_pushed",
+	/** G: the item's pull request was opened (or an open one found and adopted). */
+	"work.pr_opened",
+	/** G: the pull request's checks turned failing or passing, or its review asked for changes. */
+	"work.pr_checks",
+	/** G: the pull request was closed without being merged. */
+	"work.pr_closed",
+	/** G: GitHub accepted the merge but queued it (a merge queue or auto-merge). */
+	"work.pr_queued",
+] as const;
+export type TeamWorkEventKind = (typeof TEAM_WORK_EVENT_KINDS)[number];
 
 // ── P4: the team page ────────────────────────────────────────────────────────
 
@@ -253,6 +286,26 @@ export function boardColumnIsFinished(column: TeamBoardColumn): boolean {
 export const TEAM_BOARD_PAGE_LIMIT = 50;
 /** Most team events one activity page returns. */
 export const TEAM_EVENTS_PAGE_LIMIT = 50;
+/**
+ * Event kinds the team page shows as dividers in the coordinator conversation (team mode), and
+ * the only kinds the events read's `kinds` filter accepts.
+ */
+export const TEAM_CONVERSATION_EVENT_KINDS = [
+	"work.review",
+	"work.returned",
+	"work.merged",
+	"work.pr_opened",
+	"work.merge_failed",
+] as const;
+export type TeamConversationEventKind = (typeof TEAM_CONVERSATION_EVENT_KINDS)[number];
+/** The detail keys a `kinds`-filtered events read keeps (a divider needs no more). */
+export const TEAM_CONVERSATION_DETAIL_KEYS = [
+	"verdict",
+	"round",
+	"pr",
+	"detectedBy",
+	"reopened",
+] as const;
 /** Most pending approvals the team page lists (plan §二.12). */
 export const TEAM_APPROVALS_LIMIT = 50;
 /** Most running agents the summary names (the count is capped one higher). */
@@ -270,6 +323,11 @@ export interface TeamAgentRef {
 	title: string | null;
 	/** Narrator run status: idle / working / waiting / archived. */
 	status: string;
+	/**
+	 * R: a running worker's newest tool call, in the summary's running list only (at most
+	 * {@link TEAM_RUNNING_AGENTS_LIMIT} probes per summary), so a row's "doing now" stays live.
+	 */
+	activity?: TeamWorkerActivity | null;
 }
 
 /** One card on the board. Never carries the changed paths or other large columns. */
@@ -287,10 +345,15 @@ export interface TeamBoardItem {
 	lastReview: TeamReviewVerdict | null;
 	/** Whether a worktree is still recorded (finished items with one can be cleaned). */
 	hasWorktree: boolean;
-	/** Project-level exclusive lock key, when the item holds one. */
-	exclusiveKey: string | null;
 	createdAt: string;
 	updatedAt: string;
+	/** R: what a working or waiting worker did last; absent or null otherwise. */
+	activity?: TeamWorkerActivity | null;
+	/**
+	 * D: the items this one waits for to merge (a reminder, never a start gate; at most
+	 * {@link TEAM_WORK_DEPENDENCIES_MAX}), oldest created first (ties by id).
+	 */
+	dependsOn?: TeamWorkDependencyRef[];
 }
 
 export interface TeamBoardColumnPage {
@@ -338,6 +401,26 @@ export function teamApprovalKind(toolName: string): TeamApprovalKind {
 	return (TEAM_SESSION_DECIDED_TOOLS as Record<string, TeamApprovalKind>)[toolName] ?? "tool";
 }
 
+/** One question answered in place on the team page (`TeamPendingApproval.answerForm`). */
+export interface TeamQuestionForm {
+	/** The answers key the session's own form sends (the question's header), also its title. */
+	header: string;
+	/** The question's full prompt under its title (the normalized `description`), if any. */
+	description: string | null;
+	/** Each option's explanation, in the order of {@link options}; null when it has none. */
+	optionDescriptions: (string | null)[];
+	/**
+	 * The option titles exactly as the session's form sends them (the answer value): never
+	 * shortened here, the page clips only what it displays. At most
+	 * {@link TEAM_QUESTION_OPTIONS_MAX}; a question with more has no in-place form.
+	 */
+	options: string[];
+	multiSelect: boolean;
+}
+
+/** Options of an in-place question the approvals list carries. */
+export const TEAM_QUESTION_OPTIONS_MAX = 6;
+
 /** A tool call of the team tree waiting for a person. */
 export interface TeamPendingApproval {
 	/** The permission request id (the tool call id) the approve / deny routes take. */
@@ -345,6 +428,8 @@ export interface TeamPendingApproval {
 	agent: TeamAgentRef;
 	/** 0 = the coordinator, 1 = a worker, 2 = a worker's helper. */
 	depth: number;
+	/** R: the session's parent (a helper's worker), to tie the call to a work item. */
+	parentId?: string | null;
 	toolName: string;
 	/** "tool": approve / deny here; anything else is answered in the session (open it). */
 	kind: TeamApprovalKind;
@@ -352,6 +437,12 @@ export interface TeamPendingApproval {
 	preview: string;
 	/** For a question: the questions asked (at most three, each clipped). */
 	questions: string[];
+	/**
+	 * R: a call asking exactly one question, read whole from its input's bounded prefix: the
+	 * answer key (its header) and its options, so it can be answered in place. Absent otherwise
+	 * (several questions, or an input too long to read here: its session has the full form).
+	 */
+	answerForm?: TeamQuestionForm | null;
 	decisionReason: string | null;
 	createdAt: string;
 }
@@ -372,11 +463,6 @@ export interface TeamApprovalsResponse {
 	 * reflections came first): there may be visible ones it did not reach.
 	 */
 	unscanned: boolean;
-	/**
-	 * M1: the latest decisions people took on the tree's calls (approved, denied, answered),
-	 * newest first, at most {@link TEAM_RECENT_DECISIONS_LIMIT}.
-	 */
-	recent: TeamRecentDecision[];
 }
 
 /** The team page's top bar; small and cheap so the page can poll it. */
@@ -390,12 +476,30 @@ export interface TeamPageSummary {
 	runningCount: number;
 	/** Visible pending approvals counted up to the limit + 1; null for onlookers (members only). */
 	pendingApprovalCount: number | null;
+	/**
+	 * Items ready to accept, counted up to the limit + 1; null for onlookers (members only). With
+	 * `pendingApprovalCount` it is the coordinator session's amber team badge count, the same sum
+	 * as the sidebar's team tab. Optional: an older server does not send it.
+	 */
+	readyItemCount?: number | null;
 	/** Work items per board column. */
 	columnCounts: Record<TeamBoardColumn, number>;
 	/** The newest team event: the page refetches the board and activity when it changes. */
 	lastEventId: string | null;
 	lastEventAt: string | null;
+	/** R: messages in the coordinator's conversation (0: nobody has spoken to it yet). */
+	coordinatorMessageCount?: number;
+	/** R: how the coordinator's last turn ended (`user_interrupt`: a person stopped it). */
+	coordinatorStopReason?: string | null;
+	/**
+	 * R: finished (merged / cancelled) items still holding a worktree, counted up to
+	 * {@link TEAM_HELD_WORKTREES_LIMIT} + 1: the team cannot be disbanded until they are cleaned.
+	 */
+	heldWorktreeCount?: number;
 }
+
+/** Finished items holding a worktree the summary counts (one more means "more"). */
+export const TEAM_HELD_WORKTREES_LIMIT = 50;
 
 // ── X: who is changing what across teams, exclusive paths ────────────────────
 
@@ -420,40 +524,57 @@ export const TEAM_OVERLAP_NOTICE_INTERVAL_MS = 10 * 60_000;
  */
 export const TEAM_CHANGED_DIR_SUFFIX = "/";
 
-/** Most exclusive path globs one project lists, and their UTF-8 budget serialized. */
-export const TEAM_EXCLUSIVE_PATHS_MAX = 50;
+/**
+ * Most exclusive path globs one project lists (people edit the list in the project settings;
+ * each glob is one lock with its own holder), and their UTF-8 budget serialized.
+ */
+export const TEAM_EXCLUSIVE_PATHS_MAX = 10;
 export const TEAM_EXCLUSIVE_PATHS_MAX_BYTES = 4 * 1024;
 export const TEAM_EXCLUSIVE_PATH_MAX_LENGTH = 200;
 
 /**
- * The lock key a work item holds while its changes touch the project's exclusive paths: one lock
- * per project (`team_work_items (project_id, exclusive_key)` is unique), taken at `work.ready`,
- * released when the holder is merged or cancelled, or by a person with project manage access.
- */
-export const TEAM_EXCLUSIVE_LOCK_KEY = "paths";
-
-/**
  * Teams settings of a project (`projects.chapter_settings.teams`). Example for NarraFork itself,
- * where only one in-flight branch may add a migration:
+ * where one agent at a time keeps the migrations:
  * `{ "exclusivePaths": ["drizzle/**", "drizzle-postgres/**", "server/db/schema.ts"] }`.
  * Nothing is filled in automatically.
  */
 export interface TeamProjectSettings {
 	/**
-	 * Path globs (relative to the repository root, `**` for any depth) only one item may change at
-	 * a time. `dir/` is stored as `dir/**`; a bare name without glob characters (`drizzle`) covers
-	 * that file or directory and everything under it.
+	 * Path globs (relative to the repository root, `**` for any depth) only their lock's holder
+	 * (one agent a coordinator assigns, `team_path_locks`) may change with its file writes; with no
+	 * holder, no agent may. At most {@link TEAM_EXCLUSIVE_PATHS_MAX}. `dir/` is stored as `dir/**`;
+	 * a bare name without glob characters (`drizzle`) covers that file or directory and everything
+	 * under it.
 	 */
 	exclusivePaths?: string[];
 }
 
-/** Events written by X. */
-export type TeamOverlapEventKind =
-	| "work.merged"
-	| "work.overlap"
-	| "work.exclusive_taken"
-	| "work.exclusive_refused"
-	| "work.exclusive_released";
+/**
+ * Events written by X. The three `work.exclusive_*` kinds are the old ready-time lock's: no longer
+ * written, still shown in the activity of teams that recorded them.
+ */
+export const TEAM_OVERLAP_EVENT_KINDS = [
+	"work.merged",
+	"work.overlap",
+	"work.exclusive_taken",
+	"work.exclusive_refused",
+	"work.exclusive_released",
+] as const;
+export type TeamOverlapEventKind = (typeof TEAM_OVERLAP_EVENT_KINDS)[number];
+
+/**
+ * Q4: events of the exclusive paths' locks, team-level (no work item), on the holder's team:
+ * a coordinator assigned or transferred one (`lock.assigned`, detail `{ pattern, holder,
+ * previous }`), it was released (`lock.released`, detail `{ pattern, holder, reason }`: the
+ * coordinator, a person (`forced`), or automatically), and a work item's branch changed paths
+ * under a lock its worker does not hold (`lock.violation`, on that item, recorded once per set).
+ */
+export const TEAM_PATH_LOCK_EVENT_KINDS = [
+	"lock.assigned",
+	"lock.released",
+	"lock.violation",
+] as const;
+export type TeamPathLockEventKind = (typeof TEAM_PATH_LOCK_EVENT_KINDS)[number];
 
 /** How much of a work item the reader may see. */
 export type TeamOverlapAccess = "member" | "reader" | "hidden";
@@ -473,7 +594,6 @@ export interface TeamOverlapItemRef {
 	id?: string;
 	state?: TeamWorkItemState;
 	branch?: string | null;
-	exclusiveKey?: string | null;
 }
 
 export interface TeamOverlapEntry {
@@ -484,13 +604,31 @@ export interface TeamOverlapEntry {
 	items: TeamOverlapItemRef[];
 }
 
-export interface TeamExclusiveLockView {
-	key: string;
-	holder: TeamOverlapItemRef;
-	/** The reader may force-release it (project manage access). */
+/**
+ * Q4: who holds one exclusive path, as one person may see it: a reader of the holder's team sees
+ * the team and the holder (alias and id); anyone else only that another team holds it.
+ */
+export interface TeamPathLockHolderView {
+	access: TeamOverlapAccess;
+	teamId?: string;
+	teamName?: string;
+	/** Reader and member: the holder narrator and its alias. */
+	id?: string;
+	label?: string;
+	assignedAt?: string;
+}
+
+/** One exclusive path of a project and its holder (null: nobody holds it). */
+export interface TeamPathLockView {
+	pattern: string;
+	holder: TeamPathLockHolderView | null;
+}
+
+/** `GET /api/projects/:projectId/path-locks`. */
+export interface TeamPathLocksResponse {
+	paths: TeamPathLockView[];
+	/** The reader may force-release a holder (project manage access). */
 	canRelease: boolean;
-	/** The holder's id, for the release call (only when the reader may release it). */
-	holderId?: string;
 }
 
 /** `GET /api/projects/:projectId/team-overlaps`. */
@@ -507,7 +645,6 @@ export interface TeamOverlapResponse {
 	/** Entries not listed (over {@link TEAM_OVERLAP_LIST_LIMIT}). */
 	moreEntries: number;
 	exclusivePaths: string[];
-	locks: TeamExclusiveLockView[];
 }
 
 // ── M1: several people in one team ───────────────────────────────────────────
@@ -578,22 +715,202 @@ export const TEAM_PERSON_DECISION_EVENT_KINDS = [
 ] as const;
 export type TeamPersonDecisionEventKind = (typeof TEAM_PERSON_DECISION_EVENT_KINDS)[number];
 
-/** Most recent decisions the approvals drawer lists. */
-export const TEAM_RECENT_DECISIONS_LIMIT = 10;
+// ── R: the team page redesign (work list, drawer, return with a reason) ─────────────────────
 
-/** A decision a person took on a call of the team tree, for the approvals drawer. */
-export interface TeamRecentDecision {
-	/** The team event id. */
-	id: string;
-	kind: TeamPersonDecisionEventKind;
-	/** The person who decided, and their username when still known. */
-	actorId: string | null;
-	actorName: string | null;
+/**
+ * What a running worker did last, for its row's second line: the newest tool call of its
+ * session (name and a short preview of its input). Only for items whose worker is working or
+ * waiting; the board reads it with one indexed probe per such row.
+ */
+export interface TeamWorkerActivity {
 	toolName: string;
-	approvalKind: TeamApprovalKind;
-	/** The session the call belonged to, and its level (0 coordinator, 1 worker, 2 helper). */
-	agentId: string | null;
-	agentTitle: string | null;
-	depth: number;
-	createdAt: string;
+	/** At most {@link TEAM_ACTIVITY_PREVIEW_CHARS} characters. */
+	preview: string;
+	at: string;
 }
+
+/** Characters of a worker's newest tool input a row shows. */
+export const TEAM_ACTIVITY_PREVIEW_CHARS = 120;
+
+/** A branch's size against its merge base: lines added and removed, files changed. */
+export interface TeamWorkDiffStat {
+	added: number;
+	removed: number;
+	files: number;
+	/** Files git counts as binary (no line counts). */
+	binaryFiles: number;
+	/** The listing was over its byte cap: the counts cover what was read. */
+	truncated: boolean;
+}
+
+/** Most work items `GET …/work-stats` takes in one request. */
+export const TEAM_WORK_STATS_IDS_MAX = 50;
+
+/** `GET …/teams/:teamId/work-stats?ids=…`: null for an item whose size is not known. */
+export interface TeamWorkStatsResponse {
+	stats: Record<string, TeamWorkDiffStat | null>;
+}
+
+/** One file a work item's branch changed; null line counts for a binary file. */
+export interface TeamWorkFileChange {
+	path: string;
+	added: number | null;
+	removed: number | null;
+}
+
+/** Most changed files the drawer lists. */
+export const TEAM_WORK_FILES_LIMIT = 300;
+/** Most events of one work item the drawer reads (its timeline and review rounds). */
+export const TEAM_WORK_EVENTS_LIMIT = 100;
+/** Bytes of one file's diff the drawer shows; past it the text is cut off. */
+export const TEAM_WORK_DIFF_MAX_BYTES = 64 * 1024;
+
+/**
+ * Event of a person sending a work item back to its worker with a reason (from in review or
+ * ready to in progress), counted as a review round with a blocker verdict. P6a removed the
+ * return: a person asks for changes as a message to the coordinator now. Nothing writes these,
+ * but old rows stay readable in the activity feed and the drawer's review rounds.
+ */
+export const TEAM_WORK_RETURNED_EVENT_KIND = "work.returned";
+/** Characters of an old return reason (reading old `work.returned` rows). */
+export const TEAM_RETURN_REASON_MAX_LENGTH = 2000;
+/**
+ * States whose drawer offers its bar of requests to the coordinator (request changes, merge),
+ * each sent as the person's own message.
+ */
+export const TEAM_COORDINATOR_REQUEST_STATES: readonly TeamWorkItemState[] = ["in_review", "ready"];
+/** Characters of the change request a person types in the drawer. */
+export const TEAM_CHANGE_REQUEST_MAX_LENGTH = 2000;
+/**
+ * Characters of a review round's findings text (`work.review`'s `summary`). Small enough that
+ * the event detail stays under {@link TEAM_EVENT_DETAIL_MAX_BYTES} even when every character
+ * JSON-escapes to six bytes.
+ */
+export const TEAM_REVIEW_SUMMARY_MAX_LENGTH = 1000;
+/**
+ * Characters of findings text one drawer read sends in all: the newest rounds first, older ones
+ * cut (`summaryClipped`) once it is spent.
+ */
+export const TEAM_REVIEW_SUMMARIES_TOTAL_CHARS = 6000;
+
+/** One review round of a work item, from its events (an agent's review or a person's return). */
+export interface TeamWorkReviewRound {
+	eventId: string;
+	round: number;
+	/** The person's user id, or the agent's session id (the coordinator for agents' rounds). */
+	actorId: string | null;
+	verdict: TeamReviewVerdict;
+	findings: number | null;
+	/** `person`: returned by a person, with their reason. */
+	by: "agent" | "person" | "system";
+	actorName: string | null;
+	reason: string | null;
+	/** An agent's round: the findings as the coordinator recorded them; null when none. */
+	summary: string | null;
+	/** The findings were cut (or left out) to keep the drawer within its text budget. */
+	summaryClipped?: boolean;
+	at: string;
+}
+
+/** `GET …/teams/:teamId/work/:itemId`: everything the work item drawer shows but the diff text. */
+export interface TeamWorkItemDetail {
+	item: TeamBoardItem;
+	/** The base branch the item merges into. */
+	base: string;
+	/** Commits on the branch not in the base; null when git could not tell. */
+	aheadBy: number | null;
+	stat: TeamWorkDiffStat | null;
+	/** At most {@link TEAM_WORK_FILES_LIMIT}, in git's order. */
+	files: TeamWorkFileChange[];
+	filesMore: boolean;
+	/** A file's diff can be read (`…/work/:itemId/diff?path=`). */
+	diffAvailable: boolean;
+	/** Oldest first. */
+	reviews: TeamWorkReviewRound[];
+	/** The item's own events, oldest first, at most {@link TEAM_WORK_EVENTS_LIMIT} (the newest). */
+	events: TeamActivityEvent[];
+	eventsMore: boolean;
+	/**
+	 * The caller may send the coordinator requests about it now, as their own message (member
+	 * with project write, active team, a state in {@link TEAM_COORDINATOR_REQUEST_STATES}).
+	 */
+	canMessageCoordinator: boolean;
+	/**
+	 * D: items of this team that depend on this one, oldest created first, at most
+	 * {@link TEAM_WORK_DEPENDENTS_LIMIT}.
+	 */
+	dependents?: TeamWorkDependencyRef[];
+	dependentsMore?: boolean;
+}
+
+/** `GET …/teams/:teamId/work/:itemId/diff?path=`: one file's diff, cut at the byte cap. */
+export interface TeamWorkFileDiff {
+	path: string;
+	text: string;
+	truncated: boolean;
+}
+
+// ── D: dependencies between work items ───────────────────────────────────────
+
+/** Most dependencies one work item may have. */
+export const TEAM_WORK_DEPENDENCIES_MAX = 20;
+/** Most items that depend on one item the drawer lists. */
+export const TEAM_WORK_DEPENDENTS_LIMIT = 50;
+
+/**
+ * Injection source of the reminder a coordinator gets when a merge leaves dependents with no
+ * dependency still to merge (one note per merge, woken when idle).
+ */
+export const TEAM_UNBLOCKED_NOTE_SOURCE = "team_unblocked";
+
+/**
+ * Whether a dependency in this state is still to merge: every state but the finished ones. A
+ * merged one is done; a cancelled one never merges, so nothing waits for it (the panels show it
+ * struck through). Dependencies never gate a start: they only decide when the coordinator is
+ * reminded that a dependent's dependencies all landed.
+ */
+export function dependencyPending(state: TeamWorkItemState): boolean {
+	return !TEAM_WORK_ITEM_FINISHED_STATES.includes(state);
+}
+
+/** Another work item of the same team, as a dependency or a dependent. */
+export interface TeamWorkDependencyRef {
+	id: string;
+	title: string;
+	state: TeamWorkItemState;
+}
+
+/** The dependencies an item still waits for to merge ({@link dependencyPending}), in order. */
+export function pendingDependencies<T extends { state: TeamWorkItemState }>(
+	dependsOn: readonly T[] | undefined,
+): T[] {
+	return (dependsOn ?? []).filter((dependency) => dependencyPending(dependency.state));
+}
+
+/** One branch a team's base can be chosen from: a local name, or a remote one (`origin/main`). */
+export interface TeamBaseBranchEntry {
+	name: string;
+	committedAt: string | null;
+}
+
+/**
+ * P3a: `GET /projects/:projectId/teams/branches`, the project repository's branches for the base
+ * pickers of the dialogs that have no session yet (project read). When git fails or is slow the
+ * answer is still 200 with `available: false`: the dialog falls back to a text field, and the
+ * team route checks the typed base itself (`TEAM_BASE_BRANCH_UNRESOLVED`).
+ */
+export type TeamBaseBranchesResponse = {
+	/** The project's default branch (a new team's default base), when it has one. */
+	defaultBranch: string | null;
+} & (
+	| {
+			available: true;
+			/** The branch the project's checkout is on; null when detached or unborn. */
+			branch: string | null;
+			/** Most recently committed first, at most `GIT_BRANCH_LIST_LIMIT` each. */
+			local: TeamBaseBranchEntry[];
+			remote: TeamBaseBranchEntry[];
+			truncated: boolean;
+	  }
+	| { available: false; reason: "not_git" | "failed" | "timeout" }
+);

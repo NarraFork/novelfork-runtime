@@ -5,7 +5,6 @@
 		"manage": "You can manage this configuration.",
 		"readOnly": "Read-only: managing this configuration requires project management permission.",
 		"accessUnavailable": "Could not verify management permission. Editing is disabled.",
-		"settingsTraits": "Settings, permission rules and traits",
 		"workspaceContainers": "Workspace and container settings",
 		"devices": "Devices",
 		"knowledge": "Knowledge",
@@ -14,7 +13,6 @@
 		"instanceSettings": "Instance settings and traits",
 		"routinesSkills": "Routines and skills",
 		"unavailable": "Configuration is unavailable: it may be inaccessible, missing, or temporarily unable to load.",
-		"retirement": "The canvas entry point has retired. Existing configuration, sessions and resources remain here; no data has been moved or deleted.",
 		"sessions": "Sessions",
 		"sessionsUnavailable": "Could not load sessions.",
 		"openSession": "Open session",
@@ -25,7 +23,6 @@
 	"newSession": "New session",
 	"openOutline": "Outline",
 	"outlineNotCreated": "This project has no outline yet. Someone who can edit the project creates it by opening it.",
-	"advancedSettings": "Advanced project settings",
 	"projectDescription": "Description",
 	"defaultDirectoryHint": "Default directory for new sessions only. Existing session directories stay unchanged.",
 	"newProject": "New Project",
@@ -64,9 +61,6 @@
 	"deleteProject": "Delete Project",
 	"deleteProjectTypeName": "Type the project name to confirm:",
 	"projectDeleted": "Project deleted",
-	"commandsButton": "Commands",
-	"commandsTitle": "Project Commands",
-	"commandsDesc": "Define slash commands available to all narrators in this project. Project commands override user commands with the same name.",
 	"commandRunBashFirst": "Run Bash first",
 	"commandRunBashFirstDesc": "When enabled, using this command runs the Bash command below via the /bash flow before sending the prompt to AI. The Bash result is included in the same AI turn context.",
 	"commandRunBashFirstBadge": "Bash first",
@@ -85,21 +79,12 @@
 	"commandEmpty": "No project commands. Add one to get started.",
 	"commandDuplicateName": "A command with this name already exists",
 	"commandInvalidName": "Command name can only contain letters, numbers, hyphens and underscores",
-	"skillsButton": "Skills",
-	"routinesButton": "Routines",
-	"routinesTitle": "Built-in Routines",
-	"routinesDesc": "Enable or disable built-in commands and skills for this project. Override the global setting per routine.",
 	"routinesUnsupportedTitle": "Project routines are unavailable",
 	"routinesUnsupportedDesc": "This backend runtime does not support project-level routine overrides.",
-	"routineFollowGlobal": "Global",
-	"skillsTitle": "Project Skills",
-	"skillsDesc": "Skills are reusable instruction sets that provide domain-specific knowledge to narrators. Create and edit project skills here; new skills are saved to .narrafork/skills/<name>/SKILL.md by default.",
 	"skillsEmpty": "No skills found. Create a project skill to get started.",
 	"skillsFiles": "files",
 	"skillsLocation": "Location",
 	"skillsCompanionFiles": "Companion files",
-	"settingsButton": "Settings",
-	"settingsTitle": "Project Settings",
 	"projectWhitelistDirs": "Whitelist Directories",
 	"projectWhitelistDirsDesc": "Directories auto-allowed for narrators in this project.",
 	"projectBlacklistDirs": "Blacklist Directories",
@@ -143,67 +128,63 @@
 	},
 	"teams": {
 		"title": "Teams",
-		"newTeam": "New team",
-		"noTeams": "No teams yet.",
 		"loadFailed": "Could not load the teams.",
 		"loadMore": "Load more",
-		"open": "Open",
 		"onlooker": "Read only",
-		"archived": "Archived",
 		"pageTitle": "Team",
-		"notFound": "This team does not exist or you cannot see it.",
 		"create": {
 			"title": "New team",
 			"name": "Team name",
 			"namePlaceholder": "e.g. Release crew",
 			"nameDescription": "The name of the coordinator's session; renaming the session renames the team.",
 			"nameRequired": "A team needs a name",
+			"nameInvalid": "A team name is at most {{max}} characters",
 			"baseBranch": "Base branch",
-			"baseBranchDescription": "Where work merges back. Empty uses the project's default branch.",
+			"baseBranchDescription": "Where work merges back. A new team starts with the project's default branch (main when it has none); a team made from a session, with the branch that session is on.",
+			"baseBranchInvalid": "Not a valid branch name: use letters, digits, . _ - / (no spaces, no leading - or /, no ..)",
+			"baseBranchLocal": "Local branches",
+			"baseBranchRemote": "Remote branches",
+			"baseBranchCurrent": "current",
+			"baseBranchUnlisted": "The branches could not be listed; type the branch name.",
 			"brief": "Brief",
 			"briefDescription": "Shared rules for the coordinator and every agent it sends (up to 4 KB).",
+			"briefTooLong": "The brief is limited to 4 KB",
 			"submit": "Create team",
 			"cancel": "Cancel",
 			"failed": "Could not create the team"
 		},
-		"tabs": {
-			"conversation": "Conversation",
-			"board": "Board",
-			"activity": "Activity"
+		"upgrade": {
+			"menu": "Upgrade to a team",
+			"title": "Upgrade this session to a team",
+			"intro": "This session becomes the team's coordinator. Its conversation, working directory and sharing are kept; from the next message on it delegates the work to agents and tracks it on the team page.",
+			"submit": "Upgrade to a team",
+			"failed": "Could not upgrade the session",
+			"errors": {
+				"TEAM_ALREADY": "This session is already a team coordinator.",
+				"TEAM_SESSION_ARCHIVED": "Unarchive the session first.",
+				"NARRATOR_EXECUTION_BUSY": "The session is running or waiting. Try again once it is idle.",
+				"TEAM_WORKSPACE_UNAVAILABLE": "The session's working directory is not a local Git checkout of this project.",
+				"TEAM_SESSION_OTHER_PROJECT": "The session belongs to another project.",
+				"TEAM_SESSION_KIND_UNSUPPORTED": "This kind of session cannot become a team coordinator.",
+				"TEAM_NAME_INVALID": "Give the team a name of up to 120 characters.",
+				"PROJECT_ARCHIVED": "The project is archived.",
+				"TEAM_PROJECT_NOT_GIT": "The project's directory is not a local Git work tree.",
+				"TEAM_BASE_BRANCH_UNRESOLVED": "The base branch does not resolve to a commit in the project's repository. Enter an existing branch.",
+				"TEAM_PROJECT_CHANGED": "The project's directory or default branch changed meanwhile. Try again."
+			}
 		},
-		"columns": {
-			"queued": "Queued",
-			"in_progress": "In progress",
-			"review": "In review",
-			"done": "Done",
-			"cancelled": "Cancelled"
-		},
-		"states": {
-			"queued": "Queued",
-			"in_progress": "In progress",
-			"in_review": "In review",
-			"ready": "Ready to merge",
-			"merged": "Merged",
-			"cancelled": "Cancelled"
-		},
-		"board": {
-			"empty": "Nothing here",
-			"loadFailed": "Could not load this column.",
-			"noWorker": "No worker yet",
-			"noBranch": "No branch yet",
-			"worker": "Worker",
-			"reviewRounds_one": "{{count}} review round",
-			"reviewRounds_other": "{{count}} review rounds",
-			"verdict": {
-				"clear": "Last review: clear",
-				"blocker": "Last review: blocker"
-			},
-			"marks": {
-				"exclusive": "Exclusive: {{key}}",
-				"cleanable": "Worktree can be cleaned up"
-			},
-			"expand": "Show {{column}}",
-			"collapse": "Hide {{column}}"
+		"disband": {
+			"menu": "Disband team",
+			"title": "Disband this team?",
+			"confirm": "The team's work items and its activity history are deleted. The coordinator's session and its conversation are kept and continue as an ordinary session; branches are not touched.",
+			"confirmButton": "Disband team",
+			"failed": "Could not disband the team",
+			"done": "Team disbanded; its session is kept",
+			"errors": {
+				"TEAM_HAS_LIVE_WORK": "The team still has unfinished work items or work items holding a worktree. Finish, cancel or clean them up first.",
+				"NARRATOR_EXECUTION_BUSY": "The coordinator is running or waiting. Try again once it is idle.",
+				"TEAM_ARCHIVED": "Unarchive the team first."
+			}
 		},
 		"activity": {
 			"empty": "No activity yet.",
@@ -230,7 +211,7 @@
 			"work_cancelled": "Work cancelled",
 			"work_cleanup": "Worktree cleanup",
 			"overrun": "Coordinator went over a suggested limit",
-			"other": "{{kind}}",
+			"other": "Other team activity",
 			"approval_allowed": "Approved",
 			"approval_denied": "Denied",
 			"question_answered": "Answered a question",
@@ -238,7 +219,27 @@
 			"question_ignored": "Closed a question silently",
 			"question_supplemented": "Followed up on an answer",
 			"question_deferred": "Chose to answer a question later",
-			"question_answered_by_ai": "Had the AI answer a question"
+			"question_answered_by_ai": "Had the AI answer a question",
+			"work_merged": "Merged",
+			"work_overlap": "Changes overlap another item",
+			"work_exclusive_taken": "Took an exclusive path",
+			"work_exclusive_refused": "Exclusive path refused",
+			"work_exclusive_released": "Released an exclusive path",
+			"lock_assigned": "Assigned an exclusive path",
+			"lock_released": "Released an exclusive path",
+			"lock_violation": "Changed a locked path",
+			"work_returned": "Returned to the worker",
+			"work_dependencies_changed": "Dependencies changed",
+			"work_base_changed": "Base changed",
+			"work_unblocked": "No longer waiting",
+			"work_merge_requested": "Asked to merge",
+			"work_merge_failed": "Merge did not happen",
+			"work_merge_prepared": "Merge prepared",
+			"work_pr_pushed": "Branch pushed to GitHub",
+			"work_pr_opened": "Pull request opened",
+			"work_pr_checks": "Pull request status changed",
+			"work_pr_closed": "Pull request closed",
+			"work_pr_queued": "Pull request queued to merge"
 		},
 		"eventNote": {
 			"text": "{{text}}",
@@ -256,19 +257,44 @@
 			"decisionCoordinator": "{{tool}} · coordinator",
 			"decisionPlan": "A plan · {{agent}}",
 			"decisionPlanCoordinator": "A plan · coordinator",
-			"decisionPlanAgent": "A plan · an agent"
+			"decisionPlanAgent": "A plan · an agent",
+			"dependencies_one": "Depends on {{count}} item",
+			"dependencies_other": "Depends on {{count}} items",
+			"dependenciesCleared": "No dependencies left",
+			"baseChanged": "Now based on {{to}} (was {{from}})",
+			"unblocked": "Nothing left to wait for",
+			"mergeRequested": "Merge into the base",
+			"mergeFastForward": "Fast-forward the prepared merge",
+			"mergeConflict_one": "{{count}} conflicting file",
+			"mergeConflict_other": "{{count}} conflicting files",
+			"mergeConflictMore": "{{count}}+ conflicting files",
+			"mergePrepared": "The base is checked out at {{path}}",
+			"mergedLocal": "Merged from the team page",
+			"mergedFastForward": "Fast-forwarded where the base is checked out",
+			"mergedAncestry": "Its branch was found in the base",
+			"mergedAgent": "Merged by the coordinator",
+			"prRequested": "Push the branch and open a pull request",
+			"prMergeRequested": "Merge the pull request ({{method}})",
+			"prNumber": "Pull request #{{pr}}",
+			"prChecksFailing_one": "{{count}} check failed",
+			"prChecksFailing_other": "{{count}} checks failed",
+			"prChecksPassing": "Checks passed",
+			"prChangesRequested": "A review asked for changes",
+			"prApproved": "Approved on GitHub",
+			"mergedPullRequest": "Merged through pull request #{{pr}}",
+			"lockAssigned": "{{path}}",
+			"lockReleased_released": "{{path}} · released by the coordinator",
+			"lockReleased_forced": "{{path}} · released by a person",
+			"lockReleased_holder_archived": "{{path}} · its holder was archived",
+			"lockReleased_work_finished": "{{path}} · its holder's work item finished",
+			"lockReleased_team_archived": "{{path}} · the team was archived",
+			"lockViolation": "{{path}}: {{paths}}"
 		},
 		"top": {
-			"approvals_one": "{{shown}} approval",
-			"approvals_other": "{{shown}} approvals",
-			"running_one": "{{shown}} running",
-			"running_other": "{{shown}} running",
-			"noneRunning": "Nothing running",
 			"pauseAll": "Pause all",
 			"pauseConfirmTitle": "Pause the whole team?",
 			"pauseConfirm": "This stops the current turn of every running session in this team: the coordinator and its agents. They keep their history and can be resumed by sending a message.",
 			"pauseConfirmButton": "Pause all",
-			"membersOnly": "Only team members can approve",
 			"paused_one": "Stopped {{count}} session",
 			"paused_other": "Stopped {{count}} sessions",
 			"pausePartial": "Stopped {{stopped}}; {{failed}} could not be stopped",
@@ -276,55 +302,8 @@
 			"pauseMore": "Stopped {{stopped}}; more were running than one pause reads, pause again",
 			"pauseError": "Could not read the running sessions; nothing was stopped",
 			"pausedSomeIdle": "Stopped {{stopped}}; {{idle}} had already stopped",
-			"members": "Team members"
+			"archivedHint": "This team is archived: its work items cannot change. Workers it started may still be running. Restore the coordinator's session to continue."
 		},
-		"approvals": {
-			"title": "Pending approvals",
-			"empty": "Nothing is waiting for approval.",
-			"loadFailed": "Could not load the approvals.",
-			"more": "More are waiting; the oldest {{count}} are shown.",
-			"approve": "Approve",
-			"deny": "Deny",
-			"coordinator": "Coordinator",
-			"worker": "Worker",
-			"helper": "Helper",
-			"decided": "Decision sent",
-			"failed": "Could not send the decision",
-			"openSession": "Open session",
-			"answerInSession": "Answered in the session",
-			"kinds": {
-				"question": "Question",
-				"plan": "Plan to approve",
-				"rule": "Permission rule request"
-			},
-			"unscanned": "Many calls are waiting on a check of their own; some sessions may have more waiting. Open them to see.",
-			"recentTitle": "Recently decided",
-			"recent": {
-				"allowed": "{{who}} approved {{what}}",
-				"denied": "{{who}} denied {{what}}",
-				"answered": "{{who}} answered a question",
-				"allowedLabel": "Approved",
-				"deniedLabel": "Denied",
-				"answeredLabel": "Answered",
-				"dismissed": "{{who}} dismissed a question",
-				"ignored": "{{who}} closed a question without telling the agent",
-				"supplemented": "{{who}} followed up on an answer",
-				"dismissedLabel": "Dismissed",
-				"ignoredLabel": "Closed silently",
-				"supplementedLabel": "Followed up",
-				"deferred": "{{who}} chose to answer a question later",
-				"deferredLabel": "Answer later",
-				"answeredByAi": "{{who}} had the AI answer a question",
-				"answeredByAiLabel": "AI answered",
-				"allowedPlan": "{{who}} approved a plan",
-				"deniedPlan": "{{who}} returned a plan"
-			}
-		},
-		"agents": {
-			"title": "Running sessions"
-		},
-		"back": "Back to project",
-		"unavailable": "Teams are not available on this deployment.",
 		"members": {
 			"title": "Team members",
 			"explain": "Members can write to the coordinator: they talk to it, approve calls and answer its questions. Onlookers can only read.",
@@ -351,6 +330,394 @@
 			"manageHeading": "Who can join",
 			"manageExplain": "Give someone write access to make them a member, read access to let them look on. Removing access takes effect at once.",
 			"onlyOwnerManages": "Only the coordinator's owner or an administrator can change who is in the team."
+		},
+		"page": {
+			"status": {
+				"archived": "Archived",
+				"paused": "Paused",
+				"idle": "Idle",
+				"inProgress": "{{count}} in progress",
+				"waitingYou": "{{count}} waiting on you",
+				"waitingMembers": "{{count}} waiting on members",
+				"noWork": "No work items yet",
+				"done": "{{count}} done",
+				"waitingYouMore": "{{count}}+ waiting on you"
+			},
+			"header": {
+				"pauseAll": "Pause all",
+				"settings": "Team settings",
+				"members": "People",
+				"moreMembers": "+{{count}}"
+			},
+			"attention": {
+				"title": "Waiting on you",
+				"swipe": "Swipe",
+				"position": "{{index}} / {{total}}",
+				"more": "{{count}} more",
+				"less": "Show less",
+				"coordinator": "Coordinator",
+				"asksQuestion": "· the worker asks",
+				"coordinatorAsksQuestion": "asks",
+				"asksPlan": "· the worker proposes a plan",
+				"coordinatorAsksPlan": "proposes a plan",
+				"asksRule": "· the worker asks for a permission rule",
+				"coordinatorAsksRule": "asks for a permission rule",
+				"mergeable": "· ready to merge",
+				"deny": "Deny",
+				"approve": "Approve",
+				"writeOwn": "Write your own…",
+				"answerPlaceholder": "Your answer",
+				"send": "Send",
+				"cancel": "Cancel",
+				"answer": "Answer",
+				"viewPlan": "View plan",
+				"openSession": "Open in session",
+				"viewChanges": "View changes",
+				"revise": "Request changes",
+				"merge": "Merge",
+				"mergeDisabled": "Merge it from its card or drawer once it is ready.",
+				"files": "{{count}} files",
+				"reviewPassed": "Review passed · round {{round}}",
+				"notReviewed": "Not reviewed",
+				"decided": "Sent",
+				"failed": "Could not send it. Try again, or open the session.",
+				"questionTitle": "Answer the question",
+				"planTitle": "Plan",
+				"tooLarge": "Too large to show here: open the session.",
+				"gone": "Already answered or withdrawn.",
+				"moreInSession": "More are waiting than listed here: open the coordinator's session to see them.",
+				"unscanned": "Some waiting calls may not be listed here: open the coordinator's session to see them.",
+				"openFull": "Open session",
+				"openAsker": "Open this session",
+				"toolVerbs": {
+					"editFile": "asks to edit a file",
+					"runCommand": "asks to run a command",
+					"readFile": "asks to read a file",
+					"fetchWeb": "asks to open a web page",
+					"useTool": "asks to use {{tool}}"
+				},
+				"workerAsksAction": "· the worker {{action}}"
+			},
+			"work": {
+				"groups": {
+					"needsYou": "Needs you",
+					"needsMembers": "Waiting on members",
+					"inProgress": "In progress",
+					"review": "Review · ready",
+					"done": "Done",
+					"cancelled": "Cancelled"
+				},
+				"loadFailed": "Could not load the work items."
+			},
+			"row": {
+				"waitingAnswer": "Waiting for an answer",
+				"waitingPlan": "Plan waiting for approval",
+				"waitingRule": "Waiting for a permission rule",
+				"mergeable": "Ready to merge · review passed (round {{round}})",
+				"mergeableUnreviewed": "Ready to merge · not reviewed",
+				"mergeableBlocker": "Ready to merge · round {{round}} review asked for changes",
+				"reviewClear": "Review passed (round {{round}}) · waiting to be marked ready",
+				"reviewing": "In review · round {{round}}",
+				"queued": "Queued",
+				"merged": "Merged into {{base}}",
+				"cancelled": "Cancelled",
+				"activity": "{{tool}}",
+				"fixing": "Fixing review round {{round}}",
+				"noWorker": "No worker yet",
+				"working": "Working",
+				"workerIdle": "Worker idle",
+				"tools": {
+					"Bash": "Running",
+					"Edit": "Editing",
+					"MultiEdit": "Editing",
+					"Write": "Writing",
+					"Read": "Reading",
+					"Grep": "Searching",
+					"Glob": "Searching",
+					"WebFetch": "Fetching",
+					"Agent": "Delegating",
+					"AskUserQuestion": "Asking",
+					"ExitPlanMode": "Proposing a plan"
+				},
+				"waitingPerson": "Waiting on a person",
+				"waitingTools": {
+					"editFile": "Waiting for approval · edit a file",
+					"runCommand": "Waiting for approval · run a command",
+					"readFile": "Waiting for approval · read a file",
+					"fetchWeb": "Waiting for approval · open a web page",
+					"useTool": "Waiting for approval · {{tool}}"
+				},
+				"queuedWaitingOne": "Queued · waiting for “{{first}}” to merge",
+				"queuedWaitingTwo": "Queued · waiting for “{{first}}” and “{{second}}” to merge",
+				"queuedWaitingMany": "Queued · waiting for {{count}} items to merge"
+			},
+			"empty": {
+				"title": "Work items show up here",
+				"body": "The coordinator splits the goal into work items, one branch each, each done by a worker. When one needs your approval, an answer or acceptance, it shows at the top under “Waiting on you”.",
+				"placeholderTitle": "Work item",
+				"placeholderDoing": "What the worker is doing · lines changed",
+				"placeholderReady": "Review verdict · ready to merge"
+			},
+			"wrapUp": {
+				"title": "No open work items",
+				"bodyMerged": "{{count}} branches are merged into {{base}}. To keep going, tell the coordinator on the left; if the team is done, archive it (every record is kept, read-only) or disband it.",
+				"body": "Every work item is finished. To keep going, tell the coordinator on the left; if the team is done, archive it (every record is kept, read-only) or disband it.",
+				"archive": "Archive team",
+				"disband": "Disband…",
+				"archived": "Team archived",
+				"archiveFailed": "Could not archive the team.",
+				"held": "{{count}} finished items still hold their worktree, so the team cannot be disbanded yet: ask the coordinator to clean them up (you approve each cleanup), or archive the team."
+			},
+			"start": {
+				"title": "Tell the coordinator what this team should get done",
+				"body": "Say the goal and the constraints. The coordinator splits it into work items, one branch each, and hands them to workers.",
+				"examples": {
+					"upgrade": "Upgrade a dependency to its new major version and drop the old compatibility code; one branch per step, reviewed before merging.",
+					"issues": "Go through the issues labelled bug: fix what can be fixed, and explain in the issue what can't.",
+					"tests": "Add unit tests to the modules under server/ that have none, up to 80% coverage."
+				}
+			},
+			"drawer": {
+				"close": "Close",
+				"loadFailed": "Could not load this work item.",
+				"waitingAcceptance": "Waiting for you to accept",
+				"verdict": {
+					"clear": "Review passed",
+					"blocker": "Changes requested",
+					"none": "Not reviewed"
+				},
+				"branch": "Branch",
+				"worker": "Worker",
+				"changes": "Changes",
+				"ahead": "{{count}} commits ahead",
+				"workerSession": "worker session",
+				"noWorker": "No worker yet",
+				"noBranch": "No branch yet",
+				"filesTitle": "Changed files",
+				"filesMore": "More files changed than listed here",
+				"noFiles": "No changes yet",
+				"diffTruncated": "Cut off at 64 KB",
+				"diffFailed": "Could not read this diff.",
+				"diffUnavailable": "The changes can't be read now",
+				"reviewsTitle": "Review rounds",
+				"noReviews": "No review yet",
+				"round": "Round {{round}} · {{who}}",
+				"reviewer": "reviewer",
+				"findings": "{{count}} findings",
+				"findingsMore": "Show more",
+				"findingsLess": "Show less",
+				"findingsClipped": "The findings are too long in all; this round is not shown in full",
+				"verdictClear": "Passed",
+				"verdictBlocker": "Changes",
+				"verdictReturned": "Returned",
+				"timelineTitle": "This item's timeline",
+				"eventsMore": "Older entries are not listed",
+				"barNote": "Request changes and Merge each send the coordinator a message from you: it passes the changes on to the worker, or merges the item into {{base}} and records it.",
+				"revise": "Request changes",
+				"reviseTitle": "Request changes",
+				"revisePlaceholder": "What should change",
+				"reviseHint": "Sent to the coordinator as your message; it passes it on to the worker. The item's state does not change.",
+				"merge": "Merge into {{base}}",
+				"cancel": "Cancel",
+				"confirmRevise": "Send",
+				"dependenciesTitle": "Depends on",
+				"dependentsTitle": "Needed by",
+				"dependentsMore": "More items depend on it than listed here",
+				"dependencyNote": "Waiting for these items to merge. A reminder only: this item can start before that, and the coordinator is told when a merge leaves it nothing to wait for.",
+				"dependencyNoteStarted": "Merging these sends the coordinator a reminder, to have this item's worker bring its base in if it needs their change.",
+				"dependencyState": {
+					"queued": "Queued",
+					"in_progress": "In progress",
+					"in_review": "In review",
+					"ready": "Ready to merge",
+					"merged": "Merged",
+					"cancelled": "Cancelled"
+				}
+			},
+			"settings": {
+				"title": "Team settings",
+				"save": "Save",
+				"saved": "Team settings saved",
+				"failed": "Could not save the settings.",
+				"errors": {
+					"TEAM_BASE_BRANCH_UNRESOLVED": "\"{{branch}}\" does not name a commit in the project's repository. Check the branch name.",
+					"TEAM_PROJECT_NOT_GIT": "The project's directory is not a git repository, so no base branch can be checked.",
+					"TEAM_PROJECT_CHANGED": "The project's repository changed meanwhile. Try again.",
+					"TEAM_ARCHIVED": "The team is archived; restore it before changing its settings."
+				}
+			},
+			"marks": {
+				"worktree": "Finished but still holds its worktree; the coordinator can clean it up"
+			},
+			"running": {
+				"title": "Running sessions",
+				"none": "Nothing running"
+			},
+			"readOnlyStart": "Nobody has given the coordinator a goal yet.",
+			"coordinator": "Coordinator",
+			"askMerge": {
+				"button": "Merge",
+				"hint": "Ask the coordinator to merge it into {{base}}",
+				"message": "Please merge “{{title}}” ({{itemId}}, branch {{branch}}) into {{base}}.",
+				"messageNoBranch": "Please merge “{{title}}” ({{itemId}}) into {{base}}.",
+				"sent": "Merge request sent to the coordinator",
+				"failed": "The merge request was not sent."
+			},
+			"askRevise": {
+				"message": "Please revise “{{title}}” ({{itemId}}, {{branch}}): {{reason}}",
+				"messageNoBranch": "Please revise “{{title}}” ({{itemId}}): {{reason}}",
+				"sent": "Change request sent to the coordinator",
+				"failed": "The change request was not sent."
+			}
+		},
+		"conversation": {
+			"chipCount": "×{{count}}",
+			"chipFailed_one": "{{count}} failed",
+			"chipFailed_other": "{{count}} failed",
+			"event": {
+				"reviewClear": "「{{title}}」 passed review",
+				"reviewBlocker": "「{{title}}」 needs changes after review",
+				"returned": "「{{title}}」 was returned",
+				"merged": "「{{title}}」 was merged",
+				"mergedPr": "「{{title}}」 merged through PR #{{pr}}",
+				"prOpened": "PR #{{pr}} opened for 「{{title}}」",
+				"mergeFailed": "「{{title}}」 failed to merge",
+				"untitled": "A work item",
+				"prReopened": "PR #{{pr}} reopened for 「{{title}}」"
+			},
+			"eventLine": "{{time}} · {{text}}",
+			"chipCancelled_one": "{{count}} cancelled",
+			"chipCancelled_other": "{{count}} cancelled"
+		}
+	},
+	"page": {
+		"members_one": "{{count}} member",
+		"members_other": "{{count}} members",
+		"membersMore": "{{count}}+ members",
+		"membersHint": "Members and visibility",
+		"newTeam": "New team",
+		"more": "More",
+		"showSessions": "Teams and sessions",
+		"waitingBadge": "{{count}} waiting",
+		"attention": {
+			"ownersSession": "{{name}}'s session",
+			"more": "More are waiting than listed here: open their sessions and teams to see them.",
+			"unscanned": "Some waiting calls may not be listed here: open their sessions and teams to see them."
+		},
+		"teams": {
+			"empty": "No teams yet. A team splits a goal into work items that run side by side.",
+			"newHint": "Let a coordinator split the work and run it in parallel",
+			"numbers": {
+				"inProgress": "In progress",
+				"ready": "Ready",
+				"done": "Done"
+			}
+		},
+		"sessions": {
+			"views": {
+				"active": "Active",
+				"all": "All",
+				"mine": "Mine"
+			},
+			"recent": "Last 7 days",
+			"empty": {
+				"active": "Nothing running and nothing changed in the last 7 days.",
+				"all": "No sessions in this project yet.",
+				"mine": "You have no sessions in this project."
+			},
+			"showAll": "Show all {{count}}"
+		},
+		"newSession": "New session",
+		"waitingBadgeMore": "{{count}}+ waiting"
+	},
+	"list": {
+		"subtitle": "Projects with something waiting on you come first, the rest by recent activity. Sessions join a project by their working directory.",
+		"runningSessions_one": "{{count}}{{more}} active session",
+		"runningSessions_other": "{{count}}{{more}} active sessions",
+		"noRunningSessions": "No active sessions",
+		"teams_one": "{{count}}{{more}} team",
+		"teams_other": "{{count}}{{more}} teams",
+		"archived": "Archived",
+		"activity": {
+			"justNow": "Active just now",
+			"minutes": "{{count}} min ago",
+			"hours": "{{count}} h ago",
+			"yesterday": "Yesterday",
+			"days": "{{count}} days ago",
+			"never": "No activity yet"
+		}
+	},
+	"settingsPage": {
+		"title": "Project settings",
+		"open": "Open project settings",
+		"back": "Back to the project",
+		"autosave": "Changes save automatically",
+		"loading": "Loading…",
+		"saving": "Saving…",
+		"saveFailed": "Could not save: {{message}}",
+		"rulesCount_one": "{{count}} rule",
+		"rulesCount_other": "{{count}} rules",
+		"openDevices": "Device settings",
+		"openKnowledge": "Open the knowledge base",
+		"knowledgeNote": "The knowledge base has its own levels and tags for who may read what; it is shared across projects.",
+		"groups": {
+			"members": {
+				"title": "Members and visibility",
+				"description": "Who can see this project, and who can start sessions and approve actions in it."
+			},
+			"skills": {
+				"title": "Skills",
+				"description": "Skills the sessions of this project can use when they need them."
+			},
+			"routines": {
+				"title": "Routines",
+				"description": "\"Loaded in new sessions\" routines are available in every new session; \"load in a session\" ones are loaded by typing /load there."
+			},
+			"commands": {
+				"title": "Commands",
+				"description": "Shortcuts sessions can run by typing /, and which shell commands they may or may not run."
+			},
+			"workspace": {
+				"title": "Workspace and containers",
+				"description": "The project directory, and which directories its sessions may or may not touch."
+			},
+			"devices": {
+				"title": "Devices",
+				"description": "Which machines sessions can run tools on."
+			},
+			"knowledge": {
+				"title": "Knowledge base",
+				"description": "What the team knows, for sessions to look up."
+			}
+		},
+		"routines": {
+			"modes": {
+				"resident": "Loaded in new sessions",
+				"manual": "Load in a session",
+				"auto": "Automatic"
+			},
+			"followGlobal": "Follow global: {{mode}}"
+		},
+		"unsaved": "Not saved: {{message}}",
+		"pathSave": "Save directory",
+		"pathCancel": "Cancel",
+		"pathConfirmTitle": "Change the project directory?",
+		"pathConfirm": "The project directory changes from {{from}} to {{to}}. Sessions are re-assigned by their working directory: sessions under the new directory join this project, and sessions under the old one that are not under the new one leave it.",
+		"pathConfirmButton": "Change and re-assign",
+		"teamDefaults": {
+			"title": "Team defaults",
+			"baseBranch": "Base branch",
+			"baseBranchHint": "New teams merge their work into this branch. Each team can change its own."
+		},
+		"exclusivePaths": {
+			"title": "Exclusive paths",
+			"hint": "One path glob per line, relative to the repository root, at most {{max}}: drizzle/** (or drizzle/) is everything under drizzle, a name without wildcards (drizzle, server/db/schema.ts) is that file or directory and everything under it. Each is one lock: only the agent holding it, and helper subagents it starts (not other team workers), may change files under it, and with no holder no agent may. A coordinator holding one does not let its workers write. A team coordinator assigns holders; people's own edits are never blocked.",
+			"tooMany": "At most {{max}} exclusive paths ({{listed}} listed): each is one lock with its own holder, so keep only the few places that need one.",
+			"duplicate": "Each exclusive path can be listed only once.",
+			"unassigned": "No holder: every agent write is refused",
+			"otherTeam": "Held by an agent of a team you cannot see",
+			"heldBy": "Held by {{agent}} · {{team}}",
+			"release": "Release"
 		}
 	}
 }

@@ -26,10 +26,10 @@ mock.module("@server/services/teams/work-items", () => ({
 		branchName: "checkpoint-branch",
 		workerNarratorId: null,
 	}),
+	worktreePathOf: () => null,
 	attachWorker,
 	settleFailedStart,
 }));
-
 const { agentTool } = await import("../task");
 
 afterAll(() => mock.restore());
@@ -51,7 +51,7 @@ function context(): ToolContext {
 		currentToolUseId: "checkpoint-use",
 		toolCallBinding: { toolCallId: "checkpoint-call", attempt: 1 },
 		updateExecutionLease: {
-			kind: "resumable",
+			kind: "ordinary",
 			setNarratorId: () => {},
 			transfer: () => true,
 			release: () => {},
@@ -85,6 +85,7 @@ describe("Agent start settlement and restart checkpoints", () => {
 			expect(result).toMatchObject({
 				output: "Subagent error: model refused start",
 				isError: true,
+				metadata: { subagentLaunch: true },
 			});
 			expect(settleFailedStart).toHaveBeenCalledWith(
 				"checkpoint-team",

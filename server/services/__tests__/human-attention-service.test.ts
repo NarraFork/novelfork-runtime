@@ -13,6 +13,7 @@ import {
 	projects,
 	users,
 } from "../../db/schema";
+import * as workerRead from "../../db/worker-read";
 import type { PendingDangerReflection, PendingPermission } from "../narrator-session-state";
 import {
 	captureWorkerRejection,
@@ -452,6 +453,26 @@ describe("human attention discovery", () => {
 });
 
 describe("bounded paging and detail", () => {
+	test("a plan approval carries 计划反思 availability only while its runner is live", async () => {
+		await narrator("n");
+		const plan = await permission("n", {
+			toolName: "ExitPlanMode",
+			input: { plan: "real approvable plan" },
+			live: {
+				planReflection: async (input) => ({ decision: { action: "manual" }, input }),
+			},
+		});
+		const available = await detail(owner, `permission:${plan.row.id}`);
+		expect(available.permission?.planReflectionAvailable).toBe(true);
+		plan.pending.planReflectionRunning = true;
+		const running = await detail(owner, `permission:${plan.row.id}`);
+		expect(running.permission?.planReflectionAvailable).toBe(false);
+		const bash = await permission("n");
+		const other = await detail(owner, `permission:${bash.row.id}`);
+		expect(other.permission).toBeDefined();
+		expect(other.permission && "planReflectionAvailable" in other.permission).toBe(false);
+	});
+
 	test("more than 200 unreadable async rows cannot hide a readable question", async () => {
 		await narrator("a-hidden", { ownerUserId: outsider.userId });
 		await narrator("z-visible");
@@ -695,13 +716,14 @@ describe("bounded paging and detail", () => {
 	test("query plan seeks narrators then probes open-question index, never historical question bodies", async () => {
 		await narrator("n");
 		await question("n");
-		const all = db.all.bind(db);
+		// The page query runs through the Worker read bridge; capture it there.
+		const all = workerRead.readDbAll;
 		const queries: { sql: string; params: unknown[] }[] = [];
 		const dialect = new SQLiteSyncDialect();
-		const capture = spyOn(db, "all").mockImplementation((query) => {
-			if (typeof query !== "string") queries.push(dialect.sqlToQuery(query.getSQL()));
-			return all(query);
-		});
+		const capture = spyOn(workerRead, "readDbAll").mockImplementation(((source, query, options) => {
+			queries.push(dialect.sqlToQuery(query.getSQL()));
+			return all(source, query, options);
+		}) as typeof workerRead.readDbAll);
 		try {
 			await list(owner);
 		} finally {

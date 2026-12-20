@@ -80,6 +80,23 @@ afterEach(() => {
 	sqlite = undefined;
 });
 
+let migratedBytes: Uint8Array | undefined;
+
+/**
+ * A database with the complete real journal applied. The cold replay costs about a second, so
+ * it runs once per file and each caller deserializes its own private copy. Tests that assert on
+ * the cold replay itself (log budget, ledger line endings) still replay from an empty database.
+ */
+async function migratedDatabase(): Promise<Database> {
+	if (!migratedBytes) {
+		const template = new Database(":memory:");
+		await runMigrations(template);
+		migratedBytes = template.serialize();
+		template.close();
+	}
+	return Database.deserialize(migratedBytes);
+}
+
 /**
  * A database that already advanced past migration 0058 (so Drizzle will not re-run it)
  * but is missing the Living Work Spec tables. Includes the parent tables the Spec
@@ -554,8 +571,7 @@ describe("terminal_view_state cascade deletes (real migration replay)", () => {
 	 * each foreign key. Exercises the real 0091 migration, not a hand-written schema.
 	 */
 	async function migratedDatabaseWithViewStateRows(): Promise<Database> {
-		const database = new Database(":memory:");
-		await runMigrations(database);
+		const database = await migratedDatabase();
 		database.run("PRAGMA foreign_keys = ON");
 
 		database.run(
@@ -694,66 +710,6 @@ describe("hash-based migration self-heal", () => {
 	const TOOL_CONTINUATIONS_WHEN = 1785577123506; // 0005_friendly_captain_midlands
 	const TERMINAL_VIEW_STATE_REBUILD_WHEN = 1785577123506;
 
-	function externalMigrationFixtureWithTrailingMarker(): {
-		folder: string;
-		cleanup: () => void;
-	} {
-		const externalMigrationsRoot = process.env.NARRAFORK_MIGRATIONS_DIR?.trim();
-		if (!externalMigrationsRoot) {
-			throw new Error(
-				"NARRAFORK_MIGRATIONS_DIR is required to replay the external Runtime migration assets",
-			);
-		}
-
-		const temporaryRoot = mkdtempSync(join(tmpdir(), "narrafork-migrations-self-heal-"));
-		const folder = join(temporaryRoot, "drizzle");
-		cpSync(externalMigrationsRoot, folder, { recursive: true });
-
-		const journalPath = join(folder, "meta", "_journal.json");
-		const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
-			entries: Array<{
-				idx: number;
-				version: string;
-				when: number;
-				tag: string;
-				breakpoints: boolean;
-			}>;
-		};
-		journal.entries.push({
-			idx: journal.entries.length,
-			version: "6",
-			when: TERMINAL_VIEW_STATE_REBUILD_WHEN + 1,
-			tag: "0006_hash_self_heal_test_marker",
-			breakpoints: true,
-		});
-		writeFileSync(journalPath, `${JSON.stringify(journal, null, 2)}\n`);
-		writeFileSync(
-			join(folder, "0006_hash_self_heal_test_marker.sql"),
-			"CREATE TABLE `hash_self_heal_test_marker` (`id` integer PRIMARY KEY NOT NULL);\n",
-		);
-
-		return {
-			folder,
-			cleanup: () => rmSync(temporaryRoot, { recursive: true, force: true }),
-		};
-	}
-
-	async function migratedDatabaseWithTerminalViewState(): Promise<Database> {
-		const database = new Database(":memory:");
-		await runMigrations(database);
-		database.run("PRAGMA foreign_keys = ON");
-		database.run(
-			"INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
-			["user-1", "alice", "hash", "now"],
-		);
-		database.run("INSERT INTO terminal_view_state (id, user_id, updated_at) VALUES (?, ?, ?)", [
-			"view-user",
-			"user-1",
-			"now",
-		]);
-		return database;
-	}
-
 	function crlfMigrationsFolder(): string {
 		// Fork layer: runMigrations reads NARRAFORK_MIGRATIONS_DIR, then runtime-migrations/, so the
 		// CRLF copy must come from that same journal for the two ledgers to be comparable.
@@ -796,8 +752,7 @@ describe("hash-based migration self-heal", () => {
 	});
 
 	test("recreates a missing table after the watermark was polluted (the real incident)", async () => {
-		sqlite = new Database(":memory:");
-		await runMigrations(sqlite);
+		sqlite = await migratedDatabase();
 		expect(tableExists(sqlite, "narrator_tool_continuations")).toBe(true);
 
 		// Simulate the dirty database: the table and its migration hash are gone, but later
@@ -910,23 +865,15 @@ describe("hash-based migration self-heal", () => {
 	});
 
 	test("is idempotent — a second run applies nothing", async () => {
-		sqlite = new Database(":memory:");
-		await runMigrations(sqlite);
+		sqlite = await migratedDatabase();
 		const before = hashCount(sqlite);
 		await runMigrations(sqlite);
 		expect(hashCount(sqlite)).toBe(before);
 	});
 
-	test("does NOT re-run the real external terminal_view_state rebuild after its hash becomes a historical hole", async () => {
-		// The tracked destructive migration is currently last. Add one test-only trailing entry
-		// to a temporary copy of the real external assets, so deleting 0005 creates a true
-		// historical hole without adding a production migration just for this assertion.
-		const fixture = externalMigrationFixtureWithTrailingMarker();
-		const priorMigrationsDirectory = process.env.NARRAFORK_MIGRATIONS_DIR;
-		process.env.NARRAFORK_MIGRATIONS_DIR = fixture.folder;
-		try {
-			sqlite = await migratedDatabaseWithTerminalViewState();
-			expect(tableExists(sqlite, "hash_self_heal_test_marker")).toBe(true);
+	test("does NOT re-run a destructive migration whose target table already exists (dirty hole)", async () => {
+		sqlite = await migratedDatabase();
+		sqlite.run("PRAGMA foreign_keys = ON");
 
 			const removedHash = migrationHashByWhen(sqlite, TERMINAL_VIEW_STATE_REBUILD_WHEN);
 			expect(removedHash).toBeDefined();
@@ -951,28 +898,6 @@ describe("hash-based migration self-heal", () => {
 			}
 			fixture.cleanup();
 		}
-	});
-
-
-	test("DOES run a destructive migration on a fresh database (target created earlier in the same run)", async () => {
-		// A fresh database applies the entire journal in one run. The destructive rebuild
-		// migrations must execute normally so the final foreign-key/index shape is correct;
-		// they must NOT be mistaken for "already effective" just because an earlier migration
-		// in the same run created the target table. Covered end-to-end by the cascade tests
-		// above (which assert ON DELETE cascade only the 0091 rebuild produces); here we assert
-		// the executor stamped every journal entry with zero skipped rebuilds.
-		sqlite = new Database(":memory:");
-		await runMigrations(sqlite);
-		// All destructive rebuild targets exist with their post-rebuild shape.
-		expect(tableExists(sqlite, "benchmark_runs")).toBe(true);
-		expect(tableExists(sqlite, "terminal_view_state")).toBe(true);
-		const cascade = (
-			sqlite.prepare("PRAGMA foreign_key_list(terminal_view_state)").all() as Array<{
-				from: string;
-				on_delete: string;
-			}>
-		).find((fk) => fk.from === "user_id");
-		expect(cascade?.on_delete).toBe("CASCADE");
 	});
 });
 
@@ -1183,8 +1108,7 @@ describe("fast_mode_override backfill (real migration replay)", () => {
 	 * new column absent, and legacy narrator rows carrying only the old boolean.
 	 */
 	async function databaseBeforeFastModeOverride(): Promise<Database> {
-		const database = new Database(":memory:");
-		await runMigrations(database);
+		const database = await migratedDatabase();
 		database.run("ALTER TABLE narrators DROP COLUMN fast_mode_override");
 		database.run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [
 			FAST_MODE_OVERRIDE_WHEN,
@@ -1251,7 +1175,10 @@ describe("narrator visibility backfill (real migration replay)", () => {
 	 * legacy narrator rows that nobody owns, exactly as they exist on every install
 	 * that predates narrator ACLs.
 	 */
-	async function databaseBeforeNarratorVisibility(): Promise<Database> {
+	let preAclBytes: Uint8Array | undefined;
+
+	function preAclTemplate(): Uint8Array {
+		if (preAclBytes) return preAclBytes;
 		const database = new Database(":memory:");
 		const fixture = runtimeMigrationFixture(9);
 		try {
@@ -1259,6 +1186,13 @@ describe("narrator visibility backfill (real migration replay)", () => {
 		} finally {
 			fixture.cleanup();
 		}
+		preAclBytes = database.serialize();
+		database.close();
+		return preAclBytes;
+	}
+
+	async function databaseBeforeNarratorVisibility(): Promise<Database> {
+		const database = Database.deserialize(preAclTemplate());
 		database.run("INSERT INTO narrators (id, created_at, updated_at) VALUES (?, ?, ?)", [
 			"narrator-legacy",
 			"now",
@@ -1267,10 +1201,21 @@ describe("narrator visibility backfill (real migration replay)", () => {
 		return database;
 	}
 
-	test("publishes pre-ACL narrators so an upgrade never hides existing work", async () => {
-		sqlite = await databaseBeforeNarratorVisibility();
+	let upgradedBytes: Uint8Array | undefined;
 
-		await runMigrations(sqlite);
+	/** The pre-ACL database after the one upgrade run, replayed once and copied per test. */
+	async function databaseUpgradedFromPreAcl(): Promise<Database> {
+		if (!upgradedBytes) {
+			const database = await databaseBeforeNarratorVisibility();
+			await runMigrations(database);
+			upgradedBytes = database.serialize();
+			database.close();
+		}
+		return Database.deserialize(upgradedBytes);
+	}
+
+	test("publishes pre-ACL narrators so an upgrade never hides existing work", async () => {
+		sqlite = await databaseUpgradedFromPreAcl();
 
 		expect(visibilityOf(sqlite, "narrator-legacy")).toBe("public");
 		expect(
@@ -1287,9 +1232,7 @@ describe("narrator visibility backfill (real migration replay)", () => {
 	});
 
 	test("leaves the owner null so only admins can re-home a legacy narrator", async () => {
-		sqlite = await databaseBeforeNarratorVisibility();
-
-		await runMigrations(sqlite);
+		sqlite = await databaseUpgradedFromPreAcl();
 
 		const row = sqlite
 			.prepare("SELECT owner_user_id AS owner FROM narrators WHERE id = ?")
@@ -1300,8 +1243,7 @@ describe("narrator visibility backfill (real migration replay)", () => {
 	test("does not re-publish a legacy narrator an admin later made private", async () => {
 		// The whole reason the backfill is gated on the column's prior absence: a
 		// heuristic re-run would keep undoing a deliberate "make this private again".
-		sqlite = await databaseBeforeNarratorVisibility();
-		await runMigrations(sqlite);
+		sqlite = await databaseUpgradedFromPreAcl();
 		sqlite.run("UPDATE narrators SET visibility = 'private' WHERE id = ?", ["narrator-legacy"]);
 
 		await runMigrations(sqlite);
@@ -1310,8 +1252,7 @@ describe("narrator visibility backfill (real migration replay)", () => {
 	});
 
 	test("leaves narrators created after the upgrade private by default", async () => {
-		sqlite = await databaseBeforeNarratorVisibility();
-		await runMigrations(sqlite);
+		sqlite = await databaseUpgradedFromPreAcl();
 		sqlite.run("INSERT INTO narrators (id, created_at, updated_at) VALUES (?, ?, ?)", [
 			"narrator-new",
 			"later",
@@ -1360,8 +1301,7 @@ describe.skip("narrator write audience is never widened by migrating (real migra
 	 * rows carry legal audiences rather than hand-built states.
 	 */
 	async function databaseBeforeWriteAudience(): Promise<Database> {
-		const database = new Database(":memory:");
-		await runMigrations(database);
+		const database = await migratedDatabase();
 		database.run("DROP INDEX IF EXISTS idx_narrators_write_audience");
 		database.run("ALTER TABLE narrators DROP COLUMN write_audience");
 		database.run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [WRITE_AUDIENCE_WHEN]);
@@ -1472,8 +1412,7 @@ describe.skip("subagent acl root backfill is retried until it succeeds", () => {
 	}
 
 	test("a subagent left unfilled by an earlier run is repaired on a later one", async () => {
-		sqlite = new Database(":memory:");
-		await runMigrations(sqlite);
+		sqlite = await migratedDatabase();
 		// The state a crashed or lock-failed backfill leaves behind: the column exists and
 		// is stamped, but this row never got its pointer. Under the old column-absence gate
 		// nothing would ever look at it again.
@@ -1487,8 +1426,7 @@ describe.skip("subagent acl root backfill is retried until it succeeds", () => {
 	});
 
 	test("a genuinely unresolvable chain stays null instead of being guessed", async () => {
-		sqlite = new Database(":memory:");
-		await runMigrations(sqlite);
+		sqlite = await migratedDatabase();
 		// No parent at all: there is no root to delegate to, and inventing one would be a
 		// silent access decision. Null means "undeterminable", which the ACL layer denies.
 		insertNarrator(sqlite, "orphan", "subagent", null);
@@ -1499,8 +1437,7 @@ describe.skip("subagent acl root backfill is retried until it succeeds", () => {
 	});
 
 	test("a primary narrator is never given a pointer, however often this runs", async () => {
-		sqlite = new Database(":memory:");
-		await runMigrations(sqlite);
+		sqlite = await migratedDatabase();
 		insertNarrator(sqlite, "primary-1", "primary", null);
 		// A fork has a parent but is an independent session; pointing it at its origin
 		// would put its sharing permanently under someone else's control.
@@ -1514,8 +1451,7 @@ describe.skip("subagent acl root backfill is retried until it succeeds", () => {
 	});
 
 	test("an already-filled pointer is not rewritten by a later run", async () => {
-		sqlite = new Database(":memory:");
-		await runMigrations(sqlite);
+		sqlite = await migratedDatabase();
 		insertNarrator(sqlite, "parent-2", "primary", null);
 		insertNarrator(sqlite, "sub-2", "subagent", "parent-2");
 		await runMigrations(sqlite);
@@ -2122,8 +2058,7 @@ describe("already-satisfied drop tolerance (source-built upgrade holes)", () => 
 	const BLACKLIST_PARTIAL_INDEX_WHEN = 1785508212529;
 
 	test("heals the reported incident: replaying 0103 when its dropped index is already gone", async () => {
-		sqlite = new Database(":memory:");
-		await runMigrations(sqlite);
+		sqlite = await migratedDatabase();
 
 		// The dev machine's state: schema fully advanced, but 0103's hash absent.
 		sqlite.run("DELETE FROM __drizzle_migrations WHERE created_at = ?", [

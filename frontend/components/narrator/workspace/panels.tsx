@@ -22,7 +22,9 @@ import { NarratorDockContext } from "../dock/NarratorDockContext";
 import { OutlineDockPanel } from "../dock/OutlineDockPanel";
 import {
 	BrowserDockPanel as BrowserToolAdapter,
+	CommunicationDockPanel as CommunicationToolAdapter,
 	DetailsDockPanel as DetailsToolAdapter,
+	DrawioDockPanel as DrawioToolAdapter,
 	FileTreeDockPanel as FileTreeToolAdapter,
 	FileDockPanel as FileViewerAdapter,
 	GitDockPanel as GitToolAdapter,
@@ -227,6 +229,9 @@ function NarratorToolDockPanel(props: IDockviewPanelProps<NarratorToolPanelParam
 		case "browser":
 			inner = <BrowserToolAdapter {...toolProps} />;
 			break;
+		case "drawio":
+			inner = <DrawioToolAdapter {...toolProps} />;
+			break;
 		case "tasks":
 			inner = <TasksToolAdapter {...toolProps} />;
 			break;
@@ -241,6 +246,9 @@ function NarratorToolDockPanel(props: IDockviewPanelProps<NarratorToolPanelParam
 			break;
 		case "timeline":
 			inner = <TimelineToolAdapter {...toolProps} />;
+			break;
+		case "communication":
+			inner = <CommunicationToolAdapter {...toolProps} />;
 			break;
 		default:
 			inner = null;

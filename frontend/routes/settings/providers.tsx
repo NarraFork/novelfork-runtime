@@ -12,7 +12,7 @@ import {
 } from "@mantine/core";
 import { useMediaQuery } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
-import type { TokenDancePublicConnection } from "@shared/tokendance";
+import type { TokenDanceLoginChoice, TokenDancePublicConnection } from "@shared/tokendance";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 	createFileRoute,
@@ -54,9 +54,11 @@ import {
 	createSnapshot,
 	initialProvidersState,
 	isPlatformProviderPrefix,
+	type ProviderKeyTarget,
 	type ProvidersState,
 	providersReducer,
 	providersStateFromSettings,
+	rebasePersistedProviderKeySnapshot,
 	useIsDirty,
 	useProvidersDispatch,
 } from "../../components/providers/providers-reducer";
@@ -79,6 +81,7 @@ import {
 	useProviderModelRefreshCapability,
 	useSettingsFeatureCapability,
 } from "../../hooks/usePlatform";
+import { invalidateQuotaSnapshots } from "../../hooks/useQuotaSnapshots";
 import { api } from "../../lib/api";
 import type { ModelOption } from "../../lib/constants";
 import { replaceCurrentHistoryState } from "../../lib/history-entry";
@@ -146,7 +149,7 @@ function prepareProviderSettingsSave(state: ProvidersState) {
 
 export function SettingsProvidersPage() {
 	const { data: user } = useCurrentUser();
-	const { t } = useTranslation("settings");
+	const { t, i18n } = useTranslation("settings");
 	const { t: tc } = useTranslation("common");
 	const brand = useBrandName();
 	const confirm = useConfirmDialog();
@@ -191,6 +194,16 @@ export function SettingsProvidersPage() {
 	}, [isAddingProvider]);
 
 	const savedSnapshot = useRef(createSnapshot(initialProvidersState));
+	const syncPersistedProviderKey = useCallback((target: ProviderKeyTarget, apiKey: string) => {
+		const rebased = rebasePersistedProviderKeySnapshot(savedSnapshot.current, target, apiKey);
+		savedSnapshot.current = rebased.snapshot;
+		dispatch({
+			type: "SYNC_PERSISTED_PROVIDER_KEY",
+			target,
+			apiKey,
+			previousApiKey: rebased.previousApiKey,
+		});
+	}, []);
 
 	useEffect(() => {
 		if (settings && !state.initialized) {
@@ -289,9 +302,10 @@ export function SettingsProvidersPage() {
 		};
 	}, [state.initialized, isTokenDanceCallback, user?.role, user?.id, navigate, qc, returnEpoch, t]);
 	const tokenDanceLogin = useCallback(
-		(addPage?: Record<string, unknown>) =>
+		(addPage?: Record<string, unknown>, loginChoice?: TokenDanceLoginChoice) =>
 			startTokenDanceLogin(
 				tokenDanceDraftSnapshot(stateRef.current, savedSnapshot.current, addPage),
+				loginChoice,
 			),
 		[],
 	);
@@ -302,7 +316,8 @@ export function SettingsProvidersPage() {
 		qc.setQueryData(["admin", "settings"], fresh);
 	}, [qc]);
 
-	const savedProviderSnapshot = savedSnapshot.current;
+	const savedProviderSnapshot =
+		state.initialized && !prevInitialized.current ? createSnapshot(state) : savedSnapshot.current;
 	const isDirty = useIsDirty(state, savedProviderSnapshot);
 	/** 平台 provider 的开关都在 state 里（见 PLATFORM_PROVIDER_PREFIXES），草稿即真值。 */
 	const tokenDanceDisabled = state.tokenDanceDisabled;
@@ -400,15 +415,6 @@ export function SettingsProvidersPage() {
 		dispatch({ type: "RESTORE_FROM_SNAPSHOT", snapshot: savedSnapshot.current });
 	}, []);
 
-	// 卡片上的删除与详情页里的删除按钮是同一条路径：只从草稿移除，保存条统一提交。
-	const deleteDraftProvider = useCallback(
-		(id: string) => {
-			dispatchers.setCustomApiProviders((prev) => prev.filter((provider) => provider.id !== id));
-			dispatchers.setNugProviders((prev) => prev.filter((provider) => provider.id !== id));
-		},
-		[dispatchers.setCustomApiProviders, dispatchers.setNugProviders],
-	);
-
 	const saveProvidersState = useCallback(
 		async (stateToSave: ProvidersState = state) => {
 			if (!settingsFeatureCapability.patchSupported) {
@@ -448,8 +454,9 @@ export function SettingsProvidersPage() {
 				providersStateFromSettings(response as Record<string, unknown>),
 			);
 			dispatch({ type: "SYNC_FROM_SETTINGS", settings: response as Record<string, unknown> });
-			// 凭据可能刚被替换，额度要按新的 key 重新拉取。
-			void qc.invalidateQueries({ queryKey: ["commandcode", "usage"] });
+			// A replaced credential must never retain the previous account's quota while refetching.
+			await invalidateQuotaSnapshots(qc);
+			void qc.invalidateQueries({ queryKey: ["commandcode", "usage-summary"] });
 			// Prefix renames and removed providers move or drop provider-model overrides.
 			void qc.invalidateQueries({ queryKey: modelCatalogKeys.all });
 			// Joining or leaving auto changes which sources each auto: model has.
@@ -882,9 +889,9 @@ export function SettingsProvidersPage() {
 	}, [settings?.geminiProviders, settings?.geminiModelsGrouped]);
 
 	// ── Build provider groups for overview ──
-	// 排序键（inactive）只由 savedProviderSnapshot 决定，且 Array.sort 是稳定排序：
-	// 草稿变化时重算但顺序不变；保存成功后快照更新，同一次渲染里顺序自然重排。
+	const providerSortLocale = i18n.resolvedLanguage;
 	const providerGroups = useMemo(() => {
+		const byName = new Intl.Collator(providerSortLocale, { numeric: true, sensitivity: "base" });
 		const byPrefix = new Map<string, ModelOption[]>();
 		const platformPrefixes = new Set(["codex", "CommandCode"]);
 		if (tokenDance?.connected) platformPrefixes.add("tokendance");
@@ -911,8 +918,8 @@ export function SettingsProvidersPage() {
 				);
 				return `${protocolLabel} · ${transportLabel}`;
 			}
-			if (state.nugProviders.some((p) => p.prefix === prefix)) return "nug";
-			return undefined;
+			if (state.nugProviders.some((p) => p.prefix === prefix)) return "NUG";
+			return t("providerTypeCustom");
 		};
 
 		const addModel = (prefix: string, m: ModelOption) => {
@@ -965,81 +972,84 @@ export function SettingsProvidersPage() {
 		const draftPrefixes = new Set(
 			[...state.customApiProviders, ...state.nugProviders].map((p) => p.prefix),
 		);
+		const savedProviders = [
+			...savedProviderSnapshot.customApiProviders,
+			...savedProviderSnapshot.nugProviders,
+		];
+		const savedById = new Map(savedProviders.map((provider) => [provider.id, provider]));
 		const draftRemoved = new Set(
-			[...savedProviderSnapshot.customApiProviders, ...savedProviderSnapshot.nugProviders]
-				.map((p) => p.prefix)
-				.filter((prefix) => prefix && !draftPrefixes.has(prefix)),
+			savedProviders.map((p) => p.prefix).filter((prefix) => prefix && !draftPrefixes.has(prefix)),
 		);
 
-		return (
-			[...byPrefix]
-				.filter(([prefix]) => !draftRemoved.has(prefix))
-				.map(([prefix, models]) => {
-					const plugin = pluginByPrefix.get(prefix);
-					// Plugin providers sit in the platform column: like the builtins they are single
-					// instance and cannot be added or removed from this page.
-					const isPlatform = platformPrefixes.has(prefix) || plugin !== undefined;
+		return [...byPrefix]
+			.filter(([prefix]) => !draftRemoved.has(prefix))
+			.map(([prefix, models]) => {
+				const plugin = pluginByPrefix.get(prefix);
+				// Plugin providers sit in the platform column: like the builtins they are single
+				// instance and cannot be added or removed from this page.
+				const isPlatform = platformPrefixes.has(prefix) || plugin !== undefined;
 
-					// Find provider config for multi-instance providers so local detail toggles
-					// (provider.disabled) and overview toggles (disabledProviders) agree immediately.
-					const match = !isPlatform
-						? (state.customApiProviders.find((p) => p.prefix === prefix) ??
-							state.nugProviders.find((p) => p.prefix === prefix))
-						: undefined;
-					const providerId = match?.id;
-					// `disabledProviders` is a plain prefix set, so the overview toggle already
-					// governs plugin providers without any extra wiring. Turning one off hides its
-					// models; it deliberately does NOT stop the plugin, which may also contribute
-					// tools and views.
-					// CommandCode carries its own persisted flag (settings.commandCode.disabled,
-					// which is what stops the provider server-side), so the overview reads the
-					// draft directly and reflects a toggle before it is saved.
-					const disabled =
-						prefix === "tokendance"
-							? tokenDanceDisabled
-							: prefix === "CommandCode"
-								? state.commandCode.disabled
-								: state.disabledProviders.has(prefix) || !!match?.disabled;
+				// Find provider config for multi-instance providers so local detail toggles
+				// (provider.disabled) and overview toggles (disabledProviders) agree immediately.
+				const match = !isPlatform
+					? (state.customApiProviders.find((p) => p.prefix === prefix) ??
+						state.nugProviders.find((p) => p.prefix === prefix))
+					: undefined;
+				const providerId = match?.id;
+				// `disabledProviders` is a plain prefix set, so the overview toggle already
+				// governs plugin providers without any extra wiring. Turning one off hides its
+				// models; it deliberately does NOT stop the plugin, which may also contribute
+				// tools and views.
+				// CommandCode carries its own persisted flag (settings.commandCode.disabled,
+				// which is what stops the provider server-side), so the overview reads the
+				// draft directly and reflects a toggle before it is saved.
+				const disabled =
+					prefix === "tokendance"
+						? tokenDanceDisabled
+						: prefix === "CommandCode"
+							? state.commandCode.disabled
+							: state.disabledProviders.has(prefix) || !!match?.disabled;
 
-					// 排序只看**已保存**的开关状态：用户开着的 provider（哪怕还没配凭据）按
-					// 意图排在前面，关掉的排到最后。未配置的引导交给卡片徽章（unverified），
-					// 不再作为排序键 —— 否则无凭据的 codex 恒垫底，开关切了卡片也不动。
-					const savedMatch = !isPlatform
-						? (savedProviderSnapshot.customApiProviders.find((p) => p.prefix === prefix) ??
-							savedProviderSnapshot.nugProviders.find((p) => p.prefix === prefix))
-						: undefined;
-					const inactive =
-						prefix === "tokendance"
-							? savedProviderSnapshot.tokenDanceDisabled
-							: prefix === "CommandCode"
-								? savedProviderSnapshot.commandCode.disabled
-								: savedProviderSnapshot.disabledProviders.includes(prefix) ||
-									!!savedMatch?.disabled;
+				// 开关在草稿中立即更新，排序等保存后再移动卡片。
+				const savedMatch = providerId ? savedById.get(providerId) : undefined;
+				const inactive =
+					prefix === "tokendance"
+						? savedProviderSnapshot.tokenDanceDisabled
+						: prefix === "CommandCode"
+							? savedProviderSnapshot.commandCode.disabled
+							: savedProviderSnapshot.disabledProviders.includes(savedMatch?.prefix ?? prefix) ||
+								!!savedMatch?.disabled;
+				const label = match
+					? match.name?.trim() || prefix || match.id
+					: providerLabels[prefix]?.trim() || prefix;
 
-					return {
-						prefix,
-						providerId,
-						label:
-							prefix === "tokendance" && tokenDance?.connected
-								? tokenDance.name || "TokenDance"
-								: (providerLabels[prefix] ?? prefix),
-						badgeLabel: plugin
-							? t("providerBadgePlugin")
-							: isPlatform
-								? undefined
-								: getBadgeLabel(prefix),
-						models,
-						disabled,
-						autoExcluded: state.autoExcludedProviders.has(prefix),
-						inactive,
-						isPlatform,
-						...(plugin?.pluginId ? { pluginId: plugin.pluginId } : {}),
-						...(plugin?.contributionId ? { contributionId: plugin.contributionId } : {}),
-					};
-				})
-				// 未启用的排到最后；同组内保持原有顺序（平台 provider 固定在前）。
-				.sort((a, b) => Number(a.inactive) - Number(b.inactive))
-		);
+				return {
+					prefix,
+					providerId,
+					label:
+						prefix === "tokendance" && tokenDance?.connected
+							? tokenDance.name?.trim() || "TokenDance"
+							: label,
+					badgeLabel: plugin
+						? t("providerBadgePlugin")
+						: isPlatform
+							? undefined
+							: getBadgeLabel(prefix),
+					models,
+					disabled,
+					autoExcluded: state.autoExcludedProviders.has(prefix),
+					inactive,
+					isPlatform,
+					...(plugin?.pluginId ? { pluginId: plugin.pluginId } : {}),
+					...(plugin?.contributionId ? { contributionId: plugin.contributionId } : {}),
+				};
+			})
+			.sort(
+				(a, b) =>
+					Number(a.inactive) - Number(b.inactive) ||
+					byName.compare(a.label, b.label) ||
+					a.prefix.localeCompare(b.prefix, providerSortLocale),
+			);
 	}, [
 		codexModels,
 		commandcodeModels,
@@ -1048,6 +1058,7 @@ export function SettingsProvidersPage() {
 		geminiByProvider,
 		nugByProvider,
 		pluginProviderGroups,
+		providerSortLocale,
 		tokenDance,
 		state.customModels,
 		providerLabels,
@@ -1115,30 +1126,11 @@ export function SettingsProvidersPage() {
 		return { pluginId: group.pluginId, contributionId: group.contributionId };
 	}, [selectedProvider, providerGroups]);
 
-	const selectedProviderLabel = useMemo(() => {
-		if (!selectedProvider) return "";
-		// Platform providers: selectedProvider is the prefix
-		if (["codex", "CommandCode", "tokendance"].includes(selectedProvider)) {
-			return providerLabels[selectedProvider] ?? selectedProvider;
-		}
-		// Plugin providers are also addressed by prefix; without this they would fall
-		// through to the multi-instance lookup and render with an empty title.
-		if (selectedPluginProvider) {
-			return providerLabels[selectedProvider] ?? selectedProvider;
-		}
-		// Multi-instance providers: selectedProvider is the provider ID
-		const p =
-			state.customApiProviders.find((p) => p.id === selectedProvider) ??
-			state.nugProviders.find((p) => p.id === selectedProvider);
-		if (p?.prefix) return providerLabels[p.prefix] ?? p.prefix;
-		return p?.name ?? "";
-	}, [
-		selectedProvider,
-		selectedPluginProvider,
-		state.customApiProviders,
-		state.nugProviders,
-		providerLabels,
-	]);
+	const selectedProviderLabel =
+		providerGroups.find((group) => (group.providerId ?? group.prefix) === selectedProvider)
+			?.label ??
+		selectedProvider ??
+		"";
 
 	/** Model prefix of the selected provider: multi-instance ones are selected by id. */
 	const selectedProviderPrefix = useMemo(() => {
@@ -1284,7 +1276,7 @@ export function SettingsProvidersPage() {
 							modelProtocols={state.modelProtocols}
 							onModelProtocolChange={dispatchers.setModelProtocol}
 							onTestModel={setTestingModel}
-							onLogin={() => tokenDanceLogin()}
+							onLogin={(choice) => tokenDanceLogin(undefined, choice)}
 							onChanged={refreshTokenDanceSettings}
 							onDeleted={() => setSelectedProvider(null)}
 						/>
@@ -1294,6 +1286,7 @@ export function SettingsProvidersPage() {
 							pluginProvider={selectedPluginProvider}
 							state={state}
 							dispatchers={dispatchers}
+							onPersistedKeyChanged={syncPersistedProviderKey}
 							providerModelsMap={providerModelsMap}
 							commandcodeModels={commandcodeModels}
 							pluginModelsByPrefix={pluginModelsByPrefix}
@@ -1331,8 +1324,12 @@ export function SettingsProvidersPage() {
 					dispatchers.toggleProviderDisabled(prefix);
 				}}
 				onOpenProviderConfig={setSelectedProvider}
-				onDeleteProvider={deleteDraftProvider}
-				selectedProvider={selectedProvider}
+				claudeCliVersion={
+					// biome-ignore lint/suspicious/noExplicitAny: dynamic JSON structure
+					(settings as any)?.clientFingerprint?.claudeCliVersion
+				}
+				// biome-ignore lint/suspicious/noExplicitAny: dynamic JSON structure
+				defaultClaudeCliVersion={(settings as any)?.defaultClaudeCliVersion}
 			/>
 		);
 	};
@@ -1449,6 +1446,7 @@ interface ProviderSectionContentProps {
 	pluginProvider?: { pluginId: string; contributionId: string };
 	state: ProvidersState;
 	dispatchers: ReturnType<typeof useProvidersDispatch>;
+	onPersistedKeyChanged: (target: ProviderKeyTarget, apiKey: string) => void;
 	providerModelsMap: Record<string, ModelOption[]>;
 	/** Command Code 的模型（已带 `CommandCode:` 前缀），由后端从 Provider API 拉取并缓存。 */
 	commandcodeModels: ModelOption[];
@@ -1474,6 +1472,7 @@ function ProviderSectionContent({
 	pluginProvider,
 	state,
 	dispatchers,
+	onPersistedKeyChanged,
 	providerModelsMap,
 	commandcodeModels,
 	pluginModelsByPrefix,
@@ -1496,6 +1495,7 @@ function ProviderSectionContent({
 			<CommandCodeSection
 				value={state.commandCode}
 				onChange={dispatchers.setCommandCode}
+				onPersistedKeyChanged={(apiKey) => onPersistedKeyChanged({ kind: "command-code" }, apiKey)}
 				onToggleDisabled={() =>
 					dispatchers.setPlatformDisabled("CommandCode", !state.commandCode.disabled)
 				}
@@ -1564,6 +1564,9 @@ function ProviderSectionContent({
 			<CustomApiProviderSection
 				provider={customApiMatch}
 				onProvidersChange={dispatchers.setCustomApiProviders}
+				onPersistedKeyChanged={(apiKey) =>
+					onPersistedKeyChanged({ kind: "custom", id: customApiMatch.id }, apiKey)
+				}
 				openAIProviderModelsMap={providerModelsMap}
 				anthropicProviderModelsMap={anthropicModelsMap}
 				geminiProviderModelsMap={geminiModelsMap}
@@ -1589,6 +1592,7 @@ function ProviderSectionContent({
 			<NUGProvidersSection
 				providers={[nugMatch]}
 				onProvidersChange={dispatchers.setNugProviders}
+				onPersistedKeyChanged={(id, apiKey) => onPersistedKeyChanged({ kind: "nug", id }, apiKey)}
 				providerModelsMap={nugModelsMap}
 				hiddenModels={state.hiddenModels}
 				onToggleHidden={dispatchers.toggleHidden}

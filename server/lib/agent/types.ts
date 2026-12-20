@@ -97,24 +97,6 @@ export interface ToolExecutionLifecycleContext {
 	binding?: ToolCallBinding;
 }
 
-/** A finished tool call as `AgentConfig.annotateToolResult` sees it. */
-export interface ToolResultAnnotationInput {
-	toolName: string;
-	toolUseId: string;
-	/** The input the tool actually ran with. */
-	input: Record<string, unknown>;
-	/** The result text the model would get. */
-	output: string;
-	isError: boolean;
-	metadata?: Record<string, unknown>;
-	/** The working directory the call ran in. */
-	cwd: string;
-	/** The call ran on this server and the session's default device is this server too. */
-	local: boolean;
-	/** Where the executor's or the tool's own truncation saved the full output, if it did. */
-	fullOutputPath?: string;
-}
-
 /** Final authorization uses the immutable admitted input/target, never a live cwd hint. */
 export interface ToolFinalStartAuthorizationContext extends ToolExecutionLifecycleContext {
 	executionBackend?: import("./execution/backend").ExecutionBackend;
@@ -194,6 +176,10 @@ export interface ToolContext {
 	 * NarraFork narrators have no fixed owner, so authority is per-trigger, not per-narrator.
 	 */
 	userId?: string | null;
+	/** Scheduled origin captured by the host run binding, not by model input. */
+	scheduledTaskId?: string;
+	/** Host-enforced, scoped to Recall rather than changing other tool authority. */
+	crossRecallRestricted?: boolean;
 	/**
 	 * Project the narrator belongs to. Scopes knowledge search/read to this
 	 * project's collections + global ones (cross-project isolation).
@@ -411,8 +397,11 @@ export interface ToolDefinition {
 	name: string;
 	description: string;
 	parameters: z.ZodType;
-	/** Optional bounded, actionable validation feedback; never includes raw tool input. */
-	formatValidationError?: (error: z.ZodError) => string;
+	/**
+	 * Optional bounded, actionable validation feedback; never includes raw tool input. `input` is
+	 * the rejected input, only for choosing fixed text (e.g. what replaced a retired action).
+	 */
+	formatValidationError?: (error: z.ZodError, input?: unknown) => string;
 	/** Pre-built JSON Schema to send to providers, bypassing zodToJsonSchema conversion.
 	 *  Used by MCP tools to preserve the original inputSchema without lossy Zod round-tripping. */
 	rawJsonSchema?: Record<string, unknown>;
@@ -737,6 +726,8 @@ export type AgentEvent =
 	| {
 			type: "payment_required";
 			message: string;
+			/** 专用于该失败请求的钱包证明；不含公开 CID/私有 identity。 */
+			paymentContext?: string;
 			providerId?: string;
 			providerPrefix?: string;
 			balance?: number;
@@ -824,7 +815,7 @@ export type AgentEvent =
 			type: "quota_balance";
 			quotaBalance: string | null;
 			detailedQuotaBalance?: string | null;
-			/** Request-start provider identity; stale events must not write a replacement's cache. */
+			/** Request-start credential identity; stale events cannot update a replacement key/network. */
 			providerIdentity?: string;
 	  }
 	| {
@@ -1064,6 +1055,9 @@ export interface AgentHistoryReplacement {
 	toolLoading?: import("./tool-loading").ToolLoadingState;
 	/** The same registry candidates used to build `toolLoading`; applied only together with it. */
 	toolCandidates?: readonly ToolDefinition[];
+	/** The rebuild adopted a conversation identity written by someone else; the next
+	 * request must start a new upstream session even when prompt and epoch are unchanged. */
+	resetUpstreamSession?: boolean;
 }
 
 export interface AgentConfig {
@@ -1102,9 +1096,8 @@ export interface AgentConfig {
 	 */
 	specImported?: boolean;
 	/**
-	 * This narrator is a bot: people see only what it delivers with `Send({ user })`, so
-	 * Send offers that target. Shapes the offered schema only; the bot trait is re-read
-	 * when the message is delivered.
+	 * This narrator is a bot: its human-facing channel is its chat room. Send's static
+	 * declaration grants no access; delivery checks the persisted narrator identity.
 	 */
 	bot?: boolean;
 	/** Parent narrator ID — set for subagents, passed through to ToolContext for Team tracking */
@@ -1153,6 +1146,10 @@ export interface AgentConfig {
 	skillScopeKey?: string;
 	/** User who triggered this loop turn — flows into ToolContext.userId for knowledge ACL. */
 	userId?: string | null;
+	/** Scheduled origin captured by the host run binding, not by model input. */
+	scheduledTaskId?: string;
+	/** Evaluated after the model request's exact answer receipts have been adopted. */
+	isCrossRecallRestricted?: () => boolean;
 	/** Project this narrator belongs to — scopes knowledge injection to this project + global. */
 	projectId?: string | null;
 	/**
@@ -1166,6 +1163,17 @@ export interface AgentConfig {
 	 * only local, and tools hide the `device` parameter + SwitchDevice entirely.
 	 */
 	availableDevices?: import("./execution/backend").DeviceSummary[];
+	/**
+	 * Every device this session is authorized to execute on, before the narrower
+	 * "which devices do we name to the model" injection preference is applied.
+	 *
+	 * Execution authorization and prompt injection are two different questions:
+	 * a project-scoped device is authorized for the project's sessions but is not
+	 * injected by default (`device-injection-trait.ts`). Routing checks must use
+	 * this set, or a session whose default device is merely un-injected is refused
+	 * at its first tool call. Absent → falls back to `availableDevices`.
+	 */
+	authorizedDevices?: import("./execution/backend").DeviceSummary[];
 	/** Frozen backend/target supplied to preflight gates such as ExitPlanMode reflection. */
 	executionBackend?: import("./execution/backend").ExecutionBackend;
 	executionTarget?: ToolExecutionTarget;
@@ -1223,13 +1231,6 @@ export interface AgentConfig {
 	onToolExecutionAfter?: (
 		context: ToolExecutionLifecycleContext & { result?: ToolResult; error?: unknown },
 	) => Promise<void> | void;
-	/**
-	 * Rewrite the text of a finished tool result before it is returned (and persisted): a
-	 * team coordinator's soft-limit reminders (Project Teams P2). Runs after the tool body,
-	 * so the call itself is never changed or refused. Null keeps the output; a throw is
-	 * logged and keeps the output.
-	 */
-	annotateToolResult?: (call: ToolResultAnnotationInput) => Promise<string | null>;
 	/**
 	 * Persist an already-started tool's final result after the bounded abort drain
 	 * closed its event consumer. Never routes through a newer run's streaming state
@@ -1325,8 +1326,12 @@ export interface AgentConfig {
 	onEvent?: (event: AgentEvent) => void;
 	/** Awaited before every actual provider request, including retries and auxiliary
 	 * reflections. Unlike history hooks, this survives reflection configuration and
-	 * does not require prefix/tool-loading state. Rejection must prevent dispatch. */
-	beforeProviderRequest?: () => Promise<void>;
+	 * does not require prefix/tool-loading state. Rejection must prevent dispatch.
+	 * `{ reprepare }` also prevents dispatch of this prepared request: the loop rebuilds
+	 * it from current history (`rebuildRequestHistory`) on a fresh upstream session and
+	 * asks again; without a rebuild hook, or after repeated losses, it throws `reprepare`. */
+	// biome-ignore lint/suspicious/noConfusingVoidType: Existing admission hooks return Promise<void>, not Promise<undefined>.
+	beforeProviderRequest?: () => Promise<void | { reprepare: unknown }>;
 	/**
 	 * Called before each non-first turn in the agent loop.
 	 * If it returns a rebuilt history, the loop replaces its history and transcript —
@@ -1381,8 +1386,10 @@ export interface AgentConfig {
 		content: string,
 		questionAnswerEventIds?: ReadonlySet<string>,
 	) => void;
+	/** Fail-closed host check of the answer receipts actually supplied to this request. */
+	beforeQuestionModelInput?: (answerEventIds: ReadonlySet<string>) => Promise<void>;
 	/** Authenticated receipt candidates, checked against the actual supplied model input. */
-	getQuestionModelReceipts?: () => readonly { id: string; text: string }[];
+	getQuestionModelReceipts?: () => readonly import("./question-model-input").QuestionModelReceipt[];
 	/**
 	 * Persist a reminder the LOOP itself produced as its own message row.
 	 *

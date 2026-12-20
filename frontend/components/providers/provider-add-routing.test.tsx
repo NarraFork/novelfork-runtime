@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import type { QuotaSnapshotsResponse } from "@shared/quota-snapshot";
 import type { TokenDanceDraftSnapshot } from "@shared/tokendance";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -15,6 +16,7 @@ import { parseHTML } from "linkedom";
 import { act, type ComponentProps } from "react";
 import type { Root } from "react-dom/client";
 import { getSourcingCatalog } from "../../../server/lib/sourcing/presets";
+import { type ProviderKeyInfo, providerKeysApi } from "../../lib/api/provider-keys";
 import commonLocale from "../../locales/en/common.json";
 import settingsLocale from "../../locales/en/settings.json";
 import { SOURCING_CATALOG_QUERY_KEY } from "./provider-catalog";
@@ -97,6 +99,7 @@ function installDom() {
 			setItem: (key: string, value: string) => storage.set(key, value),
 			removeItem: (key: string) => storage.delete(key),
 		},
+		MutationObserver: window.MutationObserver,
 		ResizeObserver: class {
 			observe() {}
 			unobserve() {}
@@ -148,6 +151,9 @@ const auth = await import("../../hooks/useAuth");
 const models = await import("../../hooks/useModels");
 const customSection = await import("./CustomApiProviderSection");
 const nugSection = await import("./NUGProvidersSection");
+const RealCustomApiProviderSection = customSection.CustomApiProviderSection;
+const RealNUGProvidersSection = nugSection.NUGProvidersSection;
+let useRealProviderDetails = false;
 const { api, ApiError } = await import("../../lib/api");
 const { Route: parentFileRoute } = await import("../../routes/settings/providers");
 const { Route: addFileRoute } = await import("../../routes/settings/providers.add");
@@ -189,7 +195,9 @@ let nugDetail: ComponentProps<typeof nugSection.NUGProvidersSection> | undefined
 let saveCalls = 0;
 let confirmAnswer = false;
 let serverSettings: Record<string, unknown>;
+let quotaResponse: QuotaSnapshotsResponse;
 let savedPayloads: Record<string, unknown>[];
+let onSettingsSave: ((payload: Record<string, unknown>) => void) | undefined;
 let refreshCalls: Array<{ method: string; id: string }>;
 let requestOptions: unknown[];
 let warnings: Array<{ color?: string; title?: unknown }>;
@@ -254,10 +262,13 @@ function makeRouter(href: string) {
 
 beforeEach(() => {
 	installDom();
+	useRealProviderDetails = false;
 	saveCalls = 0;
 	confirmAnswer = false;
 	serverSettings = clone(initialSettings);
+	quotaResponse = { entries: [] };
 	savedPayloads = [];
+	onSettingsSave = undefined;
 	refreshCalls = [];
 	requestOptions = [];
 	warnings = [];
@@ -293,6 +304,13 @@ beforeEach(() => {
 		nugByProvider: [],
 		pluginProviderGroups: [],
 	} as unknown as ReturnType<typeof models.useAllModels>);
+	const quotasSpy = spyOn(api, "quotaSnapshots").mockImplementation(async () =>
+		clone(quotaResponse),
+	);
+	const usageSummarySpy = spyOn(api, "commandCodeUsageSummary").mockResolvedValue({
+		loggedIn: false,
+	});
+	const channelsSpy = spyOn(api, "nugGetChannelsHealth").mockResolvedValue({ channels: [] });
 	const getSpy = spyOn(api, "getSettings").mockImplementation(async (options) => {
 		requestOptions.push(options);
 		if (settingsGate) await settingsGate;
@@ -303,7 +321,10 @@ beforeEach(() => {
 		savedPayloads.push(clone(payload));
 		requestOptions.push(options);
 		if (saveGate) await saveGate;
-		if (!saveError || persistBeforeError) serverSettings = { ...serverSettings, ...clone(payload) };
+		if (!saveError || persistBeforeError) {
+			onSettingsSave?.(payload as Record<string, unknown>);
+			serverSettings = { ...serverSettings, ...clone(payload) };
+		}
 		if (saveError) throw saveError;
 		return clone(serverSettings);
 	});
@@ -326,15 +347,33 @@ beforeEach(() => {
 		props: ComponentProps<typeof customSection.CustomApiProviderSection>,
 	) => {
 		customDetail = props;
-		return <output data-custom-detail>{props.provider.name}</output>;
+		return useRealProviderDetails ? (
+			<RealCustomApiProviderSection {...props} />
+		) : (
+			<output data-custom-detail>{props.provider.name}</output>
+		);
 	}) as unknown as typeof customSection.CustomApiProviderSection);
 	const nugSpy = spyOn(nugSection, "NUGProvidersSection").mockImplementation(((
 		props: ComponentProps<typeof nugSection.NUGProvidersSection>,
 	) => {
 		nugDetail = props;
-		return <output data-nug-detail>{props.providers[0]?.name}</output>;
+		return useRealProviderDetails ? (
+			<RealNUGProvidersSection {...props} />
+		) : (
+			<output data-nug-detail>{props.providers[0]?.name}</output>
+		);
 	}) as unknown as typeof nugSection.NUGProvidersSection);
-	for (const spy of [authSpy, modelsSpy, getSpy, saveSpy, customSpy, nugSpy])
+	for (const spy of [
+		authSpy,
+		modelsSpy,
+		quotasSpy,
+		usageSummarySpy,
+		channelsSpy,
+		getSpy,
+		saveSpy,
+		customSpy,
+		nugSpy,
+	])
 		restorers.push(() => spy.mockRestore());
 	queryClient = new QueryClient({
 		defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -379,6 +418,28 @@ function button(key: string) {
 	if (!found) throw new Error(`Missing button: ${key}`);
 	return found;
 }
+function providerButtons() {
+	return [...container.querySelectorAll<HTMLButtonElement>("button[aria-labelledby]")];
+}
+function providerButtonLabel(node: HTMLButtonElement) {
+	return document.getElementById(node.getAttribute("aria-labelledby") ?? "")?.textContent;
+}
+function queryProviderButton(name: string) {
+	return providerButtons().find((node) => providerButtonLabel(node) === name);
+}
+function providerButton(name: string) {
+	const found = queryProviderButton(name);
+	if (!found) throw new Error(`Missing provider button: ${name}`);
+	return found;
+}
+function providerToggle(name: string) {
+	const label = i18n.t("providerOverviewToggle", { ns: "settings", name });
+	const found = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find(
+		(node) => node.getAttribute("aria-label") === label,
+	);
+	if (!found) throw new Error(`Missing provider toggle: ${name}`);
+	return found;
+}
 async function click(element: Element) {
 	await act(async () => {
 		const event = new Event("click", { bubbles: true, cancelable: true });
@@ -393,10 +454,11 @@ async function openAdd() {
 	await click(link);
 	expect(router.state.location.pathname).toBe("/settings/providers/add");
 }
-async function type(key: string, value: string) {
-	const label = [...container.querySelectorAll("label")].find((node) =>
+async function type(key: string, value: string, last = false) {
+	const labels = [...container.querySelectorAll("label")].filter((node) =>
 		node.textContent?.startsWith(text(key)),
 	);
+	const label = last ? labels.at(-1) : labels[0];
 	const input = document.getElementById(label?.getAttribute("for") ?? "");
 	if (!(input instanceof HTMLInputElement)) throw new Error(`Missing input: ${key}`);
 	if (!input.getAttribute("type")) input.setAttribute("type", "text");
@@ -436,19 +498,10 @@ async function leaveDetail() {
 	await click(back);
 }
 function expectOriginalDisabled() {
-	const card = [...container.querySelectorAll('[role="button"]')].find((node) =>
-		node.textContent?.includes("Existing provider"),
-	);
-	expect(card).toBeDefined();
-	expect(card?.querySelector("input")?.getAttribute("aria-label")).toBe(text("overviewEnable"));
+	expect(providerToggle("Existing provider").checked).toBe(false);
 }
 async function dirtyOriginal() {
-	const card = [...container.querySelectorAll('[role="button"]')].find((node) =>
-		node.textContent?.includes("Existing provider"),
-	);
-	const toggle = card?.querySelector<HTMLInputElement>("input");
-	if (!toggle) throw new Error("Missing existing provider toggle");
-	await click(toggle);
+	await click(providerToggle("Existing provider"));
 	expectOriginalDisabled();
 }
 function expectNoSave() {
@@ -463,6 +516,467 @@ const currentCustomDetail = () => customDetail;
 const resetCustomDetail = () => {
 	customDetail = undefined;
 };
+
+describe("immediate key pool changes keep the real settings draft safe", () => {
+	const entry = (id: string, masked: string, priority = 0): ProviderKeyInfo => ({
+		id,
+		masked,
+		priority,
+		label: null,
+		disabled: false,
+		disabledReason: null,
+		network: {},
+		cooldown: null,
+	});
+	for (const [groupId, section] of [
+		["CommandCode", "command-code"],
+		["pool-nug", "nug"],
+	] as const) {
+		test(`${section}: one enabled key without usage or cooldown opens the real network editor`, async () => {
+			useRealProviderDetails = true;
+			serverSettings.commandCode = { apiKey: "********ready", disabled: false };
+			serverSettings.nugProviders = [
+				{
+					id: "pool-nug",
+					name: "Single NUG",
+					prefix: "pool-nug",
+					apiKey: "********ready",
+					baseUrl: "https://nug.example",
+					defaultModel: "",
+					disabled: false,
+				},
+			];
+			queryClient.setQueryData(["admin", "settings"], clone(serverSettings));
+			const list = spyOn(providerKeysApi, "list").mockResolvedValue({
+				keys: [entry("ready-key", "********ready")],
+			});
+			restorers.push(() => list.mockRestore());
+			await mount(`/settings/providers?provider=${groupId}`);
+			const network = container.querySelector(`[aria-label="${text("credentialNetwork.button")}"]`);
+			if (!network) throw new Error("Missing ready single key network entry");
+			await click(network);
+			expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+				text("credentialNetwork.description"),
+			);
+			expect(quotaResponse.entries).toEqual([]);
+		});
+	}
+
+	test("a delayed empty response from A cannot clear B after same-page deep-link navigation", async () => {
+		useRealProviderDetails = true;
+		const template = initialSettings.customApiProviders[0];
+		if (!template) throw new Error("Missing provider fixture");
+		serverSettings.customApiProviders = [
+			{ ...template, apiKey: "********keyA" },
+			{ ...template, id: "second", prefix: "second", name: "Provider B", apiKey: "********keyB" },
+		];
+		queryClient.setQueryData(["admin", "settings"], clone(serverSettings));
+		const keyA = { ...entry("key-A", "********keyA"), disabled: true };
+		const keyB = entry("key-B", "********keyB");
+		let deletedA = false;
+		let pendingARead = false;
+		let storedB = true;
+		const readGate = Promise.withResolvers<void>();
+		const list = spyOn(providerKeysApi, "list").mockImplementation(async (providerId) => {
+			if (providerId === "second") return { keys: [keyB] };
+			if (!deletedA) return { keys: [keyA] };
+			pendingARead = true;
+			await readGate.promise;
+			return { keys: [] };
+		});
+		const remove = spyOn(providerKeysApi, "remove").mockImplementation(async (id) => {
+			expect(id).toBe(keyA.id);
+			deletedA = true;
+			serverSettings.customApiProviders = persistedProviders().map((p) =>
+				p.id === "existing" ? { ...p, apiKey: "" } : p,
+			);
+			return { ok: true };
+		});
+		for (const mock of [list, remove]) restorers.push(() => mock.mockRestore());
+		onSettingsSave = (payload) => {
+			const b = (payload.customApiProviders as Array<{ id: string; apiKey: string }>).find(
+				(p) => p.id === "second",
+			);
+			// Model the server's clear-on-empty first-key behavior for B.
+			if (b?.apiKey === "") storedB = false;
+		};
+		await mount("/settings/providers?provider=existing");
+		const originalEditor = container.querySelector('input[type="password"]');
+		const removeButton = container.querySelector(`[aria-label="${text("providerKeys.remove")}"]`);
+		if (!removeButton) throw new Error("Missing A's last-key delete button");
+		await click(removeButton);
+		expect(pendingARead).toBe(true);
+		await act(async () => {
+			await router.navigate({ to: "/settings/providers", search: { provider: "second" } });
+		});
+		expect(currentCustomDetail()?.provider.id).toBe("second");
+		// The parent editor is reused, while its keyed pool must be a new instance.
+		expect(container.querySelector('input[type="password"]')).toBe(originalEditor);
+		await act(async () => {
+			readGate.resolve();
+			await readGate.promise;
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		});
+		expect(currentCustomDetail()?.provider.apiKey).toBe("********keyB");
+		await type("customApiProviderName", "Unsaved B name");
+		await click(button("unsavedSave"));
+		const saved = savedPayloads[0]?.customApiProviders as Array<{ id: string; apiKey: string }>;
+		expect(saved.find((p) => p.id === "existing")?.apiKey).toBe("");
+		expect(saved.find((p) => p.id === "second")?.apiKey).toBe("********keyB");
+		expect(storedB).toBe(true);
+	});
+
+	for (const [groupId, section] of [
+		["CommandCode", "command-code"],
+		["pool-nug", "nug"],
+		["existing", "custom"],
+	] as const) {
+		test(`${section}: Add → Discard → unrelated Save preserves the persisted first key`, async () => {
+			useRealProviderDetails = true;
+			serverSettings.nugProviders = [
+				{
+					id: "pool-nug",
+					name: "Empty NUG",
+					prefix: "pool-nug",
+					apiKey: "",
+					baseUrl: "https://nug.example",
+					defaultModel: "",
+				},
+				{
+					id: "untouched-nug",
+					name: "Other NUG draft",
+					prefix: "other-nug",
+					apiKey: "",
+					baseUrl: "https://other.example",
+					defaultModel: "keep-model",
+				},
+			];
+			queryClient.setQueryData(["admin", "settings"], clone(serverSettings));
+			let pool: ProviderKeyInfo[] = [];
+			const masked = "********-key";
+			let releaseAdd = () => {};
+			const addGate = new Promise<void>((resolve) => {
+				releaseAdd = resolve;
+			});
+			const list = spyOn(providerKeysApi, "list").mockImplementation(async () => ({
+				keys: clone(pool),
+			}));
+			const add = spyOn(providerKeysApi, "add").mockImplementation(async () => {
+				await addGate;
+				const key = entry("new-key", masked);
+				pool = [key];
+				if (section === "command-code") serverSettings.commandCode = { apiKey: masked };
+				else {
+					const field = section === "nug" ? "nugProviders" : "customApiProviders";
+					serverSettings[field] = persistedProviders(field).map((p) =>
+						p.id === groupId ? { ...p, apiKey: masked } : p,
+					);
+				}
+				return { key };
+			});
+			onSettingsSave = (payload) => {
+				const apiKey =
+					section === "command-code"
+						? (payload.commandCode as { apiKey: string }).apiKey
+						: (
+								payload[section === "nug" ? "nugProviders" : "customApiProviders"] as Array<{
+									id: string;
+									apiKey: string;
+								}>
+							).find((p) => p.id === groupId)?.apiKey;
+				// Mirror syncFirstKeys: an empty projected field removes the first
+				// credential, while a stars-prefixed placeholder keeps the stored secret.
+				if (apiKey === "") pool.shift();
+			};
+			for (const mock of [list, add]) restorers.push(() => mock.mockRestore());
+			await mount(`/settings/providers?provider=${groupId}`);
+			await click(button("providerKeys.add"));
+			await type("providerKeys.key", "new-live-pool-key", true);
+			await click(button("providerKeys.addButton"));
+			expect(add).toHaveBeenCalledTimes(1);
+			// These edits happen while the server add is pending. Replacing the whole
+			// reducer from the refreshed settings would silently discard them.
+			if (section === "command-code") {
+				const enabled = container.querySelector(`[aria-label="${text("commandcode.enabled")}"]`);
+				if (!enabled) throw new Error("Missing Command Code enable switch");
+				await click(enabled);
+			} else
+				await type(
+					section === "nug" ? "nugProviderName" : "customApiProviderName",
+					"Unsaved local name",
+				);
+			await act(async () => {
+				releaseAdd();
+				await addGate;
+				await new Promise((resolve) => setTimeout(resolve, 0));
+			});
+			expect(list.mock.calls.length).toBeGreaterThanOrEqual(2);
+			const fresh = queryClient.getQueryData<Record<string, unknown>>(["admin", "settings"]);
+			if (section === "command-code")
+				expect((fresh?.commandCode as { apiKey?: string })?.apiKey).toBe(masked);
+			else
+				expect(
+					(
+						fresh?.[section === "nug" ? "nugProviders" : "customApiProviders"] as Array<{
+							id: string;
+							apiKey: string;
+						}>
+					).find((p) => p.id === groupId)?.apiKey,
+				).toBe(masked);
+			await click(button("unsavedDiscard"));
+			if (section === "command-code") {
+				const enabled = container.querySelector(`[aria-label="${text("commandcode.enabled")}"]`);
+				if (!enabled) throw new Error("Missing Command Code enable switch after discard");
+				await click(enabled);
+			} else
+				await type(
+					section === "nug" ? "nugProviderName" : "customApiProviderName",
+					"Unsaved local name",
+				);
+			await click(button("unsavedSave"));
+			expect(pool).toHaveLength(1);
+			expect(savedPayloads).toHaveLength(1);
+			const payload = savedPayloads[0];
+			if (section === "command-code")
+				expect(payload?.commandCode).toMatchObject({ apiKey: masked, disabled: true });
+			else {
+				const saved = (
+					payload?.[section === "nug" ? "nugProviders" : "customApiProviders"] as Array<{
+						id: string;
+						apiKey: string;
+						name: string;
+					}>
+				).find((p) => p.id === groupId);
+				expect(saved).toMatchObject({ apiKey: masked, name: "Unsaved local name" });
+			}
+			expect(JSON.stringify(payload)).not.toContain("new-live-pool-key");
+			expect(payload?.nugProviders).toContainEqual(
+				expect.objectContaining({
+					id: "untouched-nug",
+					name: "Other NUG draft",
+					defaultModel: "keep-model",
+				}),
+			);
+		});
+	}
+	for (const [groupId, section, keyLabel] of [
+		["CommandCode", "command-code", "commandcode.apiKeyLabel"],
+		["pool-nug", "nug", "nugApiKey"],
+		["existing", "custom", "customApiKey"],
+	] as const) {
+		for (const operation of ["disable", "network", "usage"]) {
+			test(`${section}: typed replacement survives backup ${operation} before Save`, async () => {
+				useRealProviderDetails = true;
+				serverSettings.commandCode = { apiKey: "********old" };
+				serverSettings.customApiProviders = persistedProviders().map((p) => ({
+					...p,
+					apiKey: "********old",
+				}));
+				serverSettings.nugProviders = [
+					{
+						id: "pool-nug",
+						name: "NUG",
+						prefix: "pool-nug",
+						apiKey: "********old",
+						baseUrl: "https://nug.example",
+						defaultModel: "",
+					},
+				];
+				queryClient.setQueryData(["admin", "settings"], clone(serverSettings));
+				quotaResponse = {
+					entries: [
+						{
+							groupId,
+							prefix: groupId,
+							templateId:
+								section === "command-code"
+									? "command-code"
+									: section === "nug"
+										? "nug"
+										: "openai-compatible",
+							credentialId: "first",
+							source: "probe",
+							supported: true,
+							snapshot: {
+								scope: "key",
+								fetchedAt: 1,
+								windows: [],
+								balances: [{ unit: "USD", remaining: 12.5 }],
+							},
+						},
+					],
+				};
+				let pool: ProviderKeyInfo[] = [
+					entry("first", "********old"),
+					{ ...entry("backup", "********back", 1), network: { proxy: { mode: "direct" } } },
+				];
+				const list = spyOn(providerKeysApi, "list").mockImplementation(async () => ({
+					keys: clone(pool),
+				}));
+				const update = spyOn(providerKeysApi, "update").mockImplementation(async (id, fields) => {
+					pool = pool.map((key) =>
+						key.id === id
+							? {
+									...key,
+									...fields,
+									network: fields.network === undefined ? key.network : (fields.network ?? {}),
+								}
+							: key,
+					);
+					const key = pool.find((key) => key.id === id);
+					if (!key) throw new Error("Unknown pool key");
+					return { key };
+				});
+				const refresh = spyOn(api, "refreshQuotaSnapshots").mockImplementation(async () =>
+					clone(quotaResponse),
+				);
+				for (const mock of [list, update, refresh]) restorers.push(() => mock.mockRestore());
+				await mount(`/settings/providers?provider=${groupId}`);
+				await type(keyLabel, "typed-new-secret");
+				if (operation === "disable") {
+					const toggle = container.querySelectorAll<HTMLInputElement>(
+						`[aria-label="${text("providerKeys.enabled")}"]`,
+					)[1];
+					if (!toggle) throw new Error("Missing backup enable switch");
+					// linkedom dispatches clicks without the browser's default checkbox toggle.
+					toggle.checked = false;
+					await click(toggle);
+					expect(update).toHaveBeenCalledWith("backup", { disabled: true });
+				} else if (operation === "network") {
+					const network = container.querySelectorAll(
+						`[aria-label="${text("credentialNetwork.button")}"]`,
+					)[1];
+					if (!network) throw new Error("Missing backup network button");
+					await click(network);
+					const reset = [...document.querySelectorAll("button")].find(
+						(b) => b.textContent?.trim() === text("credentialNetwork.reset"),
+					);
+					if (!reset) throw new Error("Missing network reset button");
+					await click(reset);
+					expect(update).toHaveBeenCalledWith("backup", { network: null });
+				} else {
+					const refreshButton = container.querySelector(
+						`[aria-label="${text("providerKeys.refreshUsage")}"]`,
+					);
+					if (!refreshButton) throw new Error("Missing pool usage refresh");
+					await click(refreshButton);
+					expect(refresh).toHaveBeenCalledWith(
+						{ groupId },
+						expect.objectContaining({ signal: expect.any(AbortSignal) }),
+					);
+					expect(container.textContent).toContain("12.5 USD");
+				}
+				await click(button("unsavedSave"));
+				const payload = savedPayloads[0];
+				const savedKey =
+					section === "command-code"
+						? (payload?.commandCode as { apiKey: string }).apiKey
+						: (
+								payload?.[section === "nug" ? "nugProviders" : "customApiProviders"] as Array<{
+									id: string;
+									apiKey: string;
+								}>
+							).find((p) => p.id === groupId)?.apiKey;
+				expect(savedKey).toBe("typed-new-secret");
+			});
+		}
+	}
+
+	for (const readPhase of ["pending", "failed"]) {
+		test(`a successful add preserves the server key when the final key-list read is ${readPhase}`, async () => {
+			useRealProviderDetails = true;
+			let releaseRead = () => {};
+			const readGate = new Promise<void>((resolve) => {
+				releaseRead = resolve;
+			});
+			let reads = 0;
+			const list = spyOn(providerKeysApi, "list").mockImplementation(async () => {
+				if (++reads === 1) return { keys: [] };
+				await readGate;
+				throw new Error("metadata unavailable");
+			});
+			const add = spyOn(providerKeysApi, "add").mockImplementation(async () => {
+				const key = entry("persisted-key", "********-key");
+				serverSettings.customApiProviders = persistedProviders().map((p) => ({
+					...p,
+					apiKey: key.masked,
+				}));
+				return { key };
+			});
+			for (const mock of [list, add]) restorers.push(() => mock.mockRestore());
+			await mount("/settings/providers?provider=existing");
+			await type("customApiProviderName", "Unrelated edit during key read");
+			await click(button("providerKeys.add"));
+			await type("providerKeys.key", "new-live-pool-key", true);
+			await click(button("providerKeys.addButton"));
+			expect(reads).toBe(2);
+			const finishRead = async () => {
+				await act(async () => {
+					releaseRead();
+					await readGate;
+					await new Promise((resolve) => setTimeout(resolve, 0));
+				});
+			};
+			if (readPhase === "failed") await finishRead();
+			await click(button("unsavedSave"));
+			expect((savedPayloads[0]?.customApiProviders as Array<{ apiKey: string }>)[0]?.apiKey).toBe(
+				"*",
+			);
+			expect(JSON.stringify(savedPayloads)).not.toContain("new-live-pool-key");
+			if (readPhase === "pending") await finishRead();
+		});
+	}
+
+	test("reorder and successive removals save the current first key mask, then an empty field", async () => {
+		useRealProviderDetails = true;
+		let pool = [
+			{ ...entry("key-a", "********aaaa"), disabled: true },
+			{ ...entry("key-b", "********bbbb", 1), disabled: true },
+		];
+		const project = () => {
+			serverSettings.customApiProviders = persistedProviders().map((p) => ({
+				...p,
+				apiKey: pool[0]?.masked ?? "",
+			}));
+		};
+		project();
+		queryClient.setQueryData(["admin", "settings"], clone(serverSettings));
+		const list = spyOn(providerKeysApi, "list").mockImplementation(async () => ({
+			keys: clone(pool),
+		}));
+		const reorder = spyOn(providerKeysApi, "reorder").mockImplementation(async (_id, ids) => {
+			pool.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+			project();
+			return { keys: clone(pool) };
+		});
+		const remove = spyOn(providerKeysApi, "remove").mockImplementation(async (id) => {
+			pool = pool.filter((key) => key.id !== id);
+			project();
+			return { ok: true };
+		});
+		for (const mock of [list, reorder, remove]) restorers.push(() => mock.mockRestore());
+		await mount("/settings/providers?provider=existing");
+		await type("customApiProviderName", "Unrelated order edit");
+		const up = container.querySelectorAll(`[aria-label="${text("providerKeys.moveUp")}"]`)[1];
+		if (!up) throw new Error("Missing second key's reorder button");
+		const listsBeforeOrder = list.mock.calls.length;
+		await click(up);
+		expect(list.mock.calls.length).toBe(listsBeforeOrder);
+		await click(button("unsavedSave"));
+		for (const _remaining of [1, 0]) {
+			const removeButton = container.querySelector(`[aria-label="${text("providerKeys.remove")}"]`);
+			if (!removeButton) throw new Error("Missing key remove button");
+			await click(removeButton);
+			await type("customApiProviderName", `Unrelated removal edit ${_remaining}`);
+			await click(button("unsavedSave"));
+		}
+		expect(
+			savedPayloads.map(
+				(payload) => (payload.customApiProviders as Array<{ apiKey: string }>)[0]?.apiKey,
+			),
+		).toEqual(["********bbbb", "********aaaa", ""]);
+	});
+});
 
 describe("provider deep link", () => {
 	test("`?provider=` opens the provider and follows URL changes while mounted", async () => {
@@ -593,7 +1107,7 @@ describe("provider add nested route", () => {
 			expect(router.state.location.pathname).toBe("/settings/providers");
 			expectOriginalDisabled();
 			// codex + CommandCode + existing: CommandCode 平台卡加入概览后多一张。
-			expect(container.querySelectorAll('[role="button"]').length).toBe(3);
+			expect(providerButtons()).toHaveLength(3);
 			expect(container.textContent).not.toContain("Discard this draft");
 			expectNoSave();
 		});
@@ -639,7 +1153,7 @@ describe("provider add nested route", () => {
 			expectOriginalDisabled();
 			expect(container.textContent).toContain(text("unsavedSave"));
 			// codex + CommandCode + existing + 新增的 draft。
-			expect(container.querySelectorAll('[role="button"]').length).toBe(4);
+			expect(providerButtons()).toHaveLength(4);
 		});
 	}
 
@@ -698,16 +1212,13 @@ describe("provider add nested route", () => {
 
 	test("an existing dirty provider edit is retained locally but never sent with the new record", async () => {
 		await mount();
-		const card = [...container.querySelectorAll('[role="button"]')].find((node) =>
-			node.textContent?.includes("Existing provider"),
-		);
-		if (!card) throw new Error("Missing existing provider");
-		await click(card);
+		await click(providerButton("Existing provider"));
 		await act(async () =>
 			customDetail?.onProvidersChange((providers) =>
 				providers.map((provider) => ({ ...provider, name: "Unsaved existing edit" })),
 			),
 		);
+		expect(container.querySelector("h3")?.textContent).toBe("Unsaved existing edit");
 		await leaveDetail();
 		await openAdd();
 		await fillDraft();
@@ -717,11 +1228,8 @@ describe("provider add nested route", () => {
 		);
 		await leaveDetail();
 		expect(container.textContent).toContain(text("unsavedSave"));
-		const editedCard = [...container.querySelectorAll('[role="button"]')].find((node) =>
-			node.textContent?.includes("Existing provider"),
-		);
-		if (!editedCard) throw new Error("Missing existing provider after rebase");
-		await click(editedCard);
+		expect(queryProviderButton("Existing provider")).toBeUndefined();
+		await click(providerButton("Unsaved existing edit"));
 		expect(customDetail?.provider.name).toBe("Unsaved existing edit");
 		expect(customDetail?.isProviderDirty?.("existing")).toBe(true);
 	});
@@ -745,11 +1253,7 @@ describe("provider add nested route", () => {
 
 	test("new creation does not persist an existing local deletion", async () => {
 		await mount();
-		const card = [...container.querySelectorAll('[role="button"]')].find((node) =>
-			node.textContent?.includes("Existing provider"),
-		);
-		if (!card) throw new Error("Missing existing provider");
-		await click(card);
+		await click(providerButton("Existing provider"));
 		await act(async () =>
 			customDetail?.onProvidersChange((providers) =>
 				providers.filter((provider) => provider.id !== "existing"),
@@ -893,11 +1397,7 @@ describe("provider add nested route", () => {
 			const password = container.querySelector<HTMLInputElement>('input[type="password"]');
 			expect(password?.value).toBe("new-unsaved-key");
 			await click(button("addProviderCancel"));
-			const card = [...container.querySelectorAll('[role="button"]')].find((node) =>
-				node.textContent?.includes("Existing provider"),
-			);
-			if (!card) throw new Error("Missing recovered provider");
-			await click(card);
+			await click(providerButton("Recovered dirty edit"));
 			expect(customDetail?.provider.name).toBe("Recovered dirty edit");
 			expect(customDetail?.provider.apiKey).toBe("unsaved-other-key");
 			expect(customDetail?.hiddenModels.has("existing:hidden")).toBe(true);
@@ -954,11 +1454,7 @@ describe("provider add nested route", () => {
 		});
 		expect(restoreSpy).toHaveBeenCalledTimes(1);
 		expect(sessionStorage.getItem(TOKENDANCE_FLOW_MARKER)).toBeNull();
-		const card = [...container.querySelectorAll('[role="button"]')].find((node) =>
-			node.textContent?.includes("Existing provider"),
-		);
-		if (!card) throw new Error("Missing recovered existing provider");
-		await click(card);
+		await click(providerButton("Existing provider"));
 		expect(customDetail?.provider.apiKey).toBe("retry-preserved-key");
 	});
 
@@ -997,12 +1493,7 @@ describe("provider add nested route", () => {
 		});
 		restorers.push(() => deleteSpy.mockRestore());
 		await mount();
-		const card = [...container.querySelectorAll('[role="button"]')].find((node) =>
-			node.textContent?.includes("TokenDance fresh"),
-		);
-		if (!card) throw new Error("Missing connected TokenDance");
-		expect(card.textContent).toContain(text("providerTypePlatform"));
-		await click(card);
+		await click(providerButton("TokenDance fresh"));
 		await click(button("tokendance.delete"));
 		expect(deleteSpy).not.toHaveBeenCalled();
 		confirmAnswer = true;
@@ -1112,11 +1603,7 @@ describe("provider add nested route", () => {
 			.mockResolvedValue({ models: [] });
 		restorers.push(() => refreshSpy.mockRestore());
 		await mount();
-		const card = [...container.querySelectorAll('[role="button"]')].find((node) =>
-			node.textContent?.includes("TokenDance fresh"),
-		);
-		if (!card) throw new Error("Missing TokenDance card");
-		await click(card);
+		await click(providerButton("TokenDance fresh"));
 		await click(button("tokendance.refresh"));
 		expect(container.textContent).toContain(text("tokendance.top_up_balance"));
 		await click(button("tokendance.refresh"));
@@ -1157,11 +1644,7 @@ describe("provider add nested route", () => {
 		);
 		restorers.push(() => updateSpy.mockRestore());
 		await mount();
-		const card = [...container.querySelectorAll('[role="button"]')].find((node) =>
-			node.textContent?.includes("TokenDance fresh"),
-		);
-		const toggle = card?.querySelector<HTMLInputElement>('input[type="checkbox"]');
-		if (!toggle) throw new Error("Missing platform switch");
+		const toggle = providerToggle("TokenDance fresh");
 		// 点击只写草稿：不触发任何连接接口，且底部保存条出现。
 		await act(async () => {
 			toggle.dispatchEvent(new Event("click", { bubbles: true }));
@@ -1210,11 +1693,7 @@ describe("provider add nested route", () => {
 		);
 		restorers.push(() => updateSpy.mockRestore());
 		await mount();
-		const card = [...container.querySelectorAll('[role="button"]')].find((node) =>
-			node.textContent?.includes("TokenDance fresh"),
-		);
-		if (!card) throw new Error("Missing TokenDance card");
-		await click(card);
+		await click(providerButton("TokenDance fresh"));
 		// 详情页的「启用」开关同样只写草稿，不直接改连接记录。
 		// The shared "use for auto models" switch sits above it; skip that one.
 		const toggle = container.querySelector<HTMLInputElement>(
@@ -1237,18 +1716,12 @@ describe("provider add nested route", () => {
 		// 概览按「平台集成 / 自定义」分区渲染，排序语义是分区内 active 在前、
 		// inactive 沉底 —— 所以断言 codex 与 CommandCode 的分区内相对顺序。
 		serverSettings = clone(initialSettings);
+
 		await mount();
-		const cardIndex = (needle: string) =>
-			[...container.querySelectorAll('[role="button"]')].findIndex((node) =>
-				node.textContent?.includes(needle),
-			);
-		// 两者都启用：按插入序 codex 在 CommandCode 前。
+		const cardIndex = (name: string) => providerButtons().indexOf(providerButton(name));
+		// 两者都启用时按名称排列。
 		expect(cardIndex("codex")).toBeLessThan(cardIndex("CommandCode"));
-		const codexCard = [...container.querySelectorAll('[role="button"]')].find((node) =>
-			node.textContent?.includes("codex"),
-		);
-		const toggle = codexCard?.querySelector<HTMLInputElement>('input[type="checkbox"]');
-		if (!toggle) throw new Error("Missing codex platform switch");
+		const toggle = providerToggle("codex");
 		// 点击只写草稿：不落库、保存条出现、卡片顺序不动。
 		await act(async () => {
 			toggle.dispatchEvent(new Event("click", { bubbles: true }));
@@ -1263,6 +1736,38 @@ describe("provider add nested route", () => {
 			(savedPayloads.at(-1)?.agent as { disabledProviders?: string[] }).disabledProviders,
 		).toContain("codex");
 		expect(cardIndex("codex")).toBeGreaterThan(cardIndex("CommandCode"));
+	});
+
+	test("overview orders configured names naturally and exposes protocol separately from the button name", async () => {
+		const relayName = "Relay 10 East Dedicated Gateway for Gemini Research and Production";
+		const template = initialSettings.customApiProviders[0];
+		serverSettings = {
+			...clone(initialSettings),
+			customApiProviders: [
+				{ ...template, name: "AAA Disabled", id: "relay-1", prefix: "relay-1", disabled: true },
+				{
+					...template,
+					name: `  ${relayName}  `,
+					id: "relay-10",
+					prefix: "relay-10",
+					protocol: "gemini-compatible",
+					geminiTransport: "interactions",
+				},
+				{ ...template, name: "Relay 2 West", id: "relay-2", prefix: "relay-2" },
+			],
+		};
+		queryClient.setQueryData(["admin", "settings"], serverSettings);
+		await mount();
+
+		const names = providerButtons().map(providerButtonLabel);
+		expect(names.slice(-3)).toEqual(["Relay 2 West", relayName, "AAA Disabled"]);
+		const geminiProvider = providerButton(relayName);
+		expect(geminiProvider.textContent).toContain(text("customApiProtocolGeminiCompatible"));
+		expect(geminiProvider.textContent).toContain(text("geminiTransportInteractionsShort"));
+		expect(geminiProvider.contains(providerToggle(relayName))).toBe(false);
+		await click(geminiProvider);
+		expect(currentCustomDetail()?.provider.id).toBe("relay-10");
+		expect(container.querySelector("h3")?.textContent).toBe(relayName);
 	});
 
 	test("slow settings keep the add-page title and back navigation visible", async () => {
@@ -1295,97 +1800,50 @@ describe("provider add nested route", () => {
 		expect(router.state.location.pathname).toBe("/settings/providers");
 		expect(container.textContent).toContain("Existing provider");
 		// codex + CommandCode + existing：CommandCode 平台卡加入概览后多一张。
-		expect(container.querySelectorAll('[role="button"]').length).toBe(3);
+		expect(providerButtons()).toHaveLength(3);
 		expectNoSave();
 	});
 });
 
 describe("草稿删除供应商", () => {
-	const card = (name: string) =>
-		[...container.querySelectorAll('[role="button"]')].find((node) =>
-			node.textContent?.includes(name),
+	function removeButton() {
+		return container.querySelector<HTMLButtonElement>(
+			`button[aria-label="${text("providerDelete")}"]`,
 		);
+	}
 
-	test("卡片上删除走出草稿，保存前卡片消失，放弃更改后回来", async () => {
+	async function deleteFromDetail() {
+		useRealProviderDetails = true;
 		await mount("/settings/providers");
-		expect(card("Existing provider")).toBeDefined();
-
-		const remove = card("Existing provider")?.querySelector(
-			`[aria-label="${text("providerDelete")}"]`,
-		);
-		expect(remove).toBeDefined();
-		await click(remove as Element);
-
-		// 与详情页里的删除同一条路径：只改草稿，卡片立刻从概览消失。
-		expect(card("Existing provider")).toBeUndefined();
-		expect(container.querySelectorAll('[role="button"]')).toHaveLength(2);
+		expect(removeButton()).toBeNull();
+		await click(providerButton("Existing provider"));
+		expect(currentCustomDetail()?.provider.id).toBe("existing");
+		const remove = removeButton();
+		if (!remove) throw new Error("Missing delete button in provider settings");
+		await click(remove);
+		// Cached model groups can outlive the draft connection until the save is sent.
+		expect(queryProviderButton("Existing provider")).toBeUndefined();
+		expect(providerButtons()).toHaveLength(2);
 		expectNoSave();
+	}
 
-		const discard = [...container.querySelectorAll("button")].find(
-			(node) => node.textContent === text("unsavedDiscard"),
-		);
-		expect(discard).toBeDefined();
-		await click(discard as Element);
-		expect(card("Existing provider")).toBeDefined();
+	test("详情可删除，放弃更改后恢复供应商", async () => {
+		await deleteFromDetail();
+		await click(button("unsavedDiscard"));
+		// 恢复草稿时 URL 仍指向原来的详情页。
+		expect(currentCustomDetail()?.provider.id).toBe("existing");
+		expect(removeButton()).not.toBeNull();
+		await leaveDetail();
+		expect(queryProviderButton("Existing provider")).toBeDefined();
 	});
 
-	test("卡片删除只在保存时提交供应商列表，保存后不会复活", async () => {
-		await mount("/settings/providers");
-		const remove = card("Existing provider")?.querySelector(
-			`[aria-label="${text("providerDelete")}"]`,
-		);
-		expect(remove).toBeDefined();
-		await click(remove as Element);
-		expectNoSave();
-
+	test("详情删除只在保存时提交供应商列表", async () => {
+		await deleteFromDetail();
 		await click(button("unsavedSave"));
 		expect(saveCalls).toBe(1);
 		expect(savedPayloads[0]?.customApiProviders).toEqual([]);
 		expect(persistedProviders()).toEqual([]);
-		expect(card("Existing provider")).toBeUndefined();
+		expect(queryProviderButton("Existing provider")).toBeUndefined();
 		expect(container.textContent).not.toContain(text("unsavedSave"));
-	});
-
-	test("平台供应商的卡片没有删除按钮", async () => {
-		await mount("/settings/providers");
-		const platform = [...container.querySelectorAll('[role="button"]')].find((node) =>
-			node.textContent?.includes(text("providerTypePlatform")),
-		);
-		expect(platform).toBeDefined();
-		expect(platform?.querySelector(`[aria-label="${text("providerDelete")}"]`)).toBeNull();
-	});
-
-	test("详情删除 API key 供应商后卡片立即消失，放弃更改后回来", async () => {
-		await mount("/settings/providers");
-		expect(card("Existing provider")).toBeDefined();
-
-		await act(async () => {
-			await router.navigate({ to: "/settings/providers", search: { provider: "existing" } });
-		});
-		const detail = currentCustomDetail();
-		expect(detail?.provider.id).toBe("existing");
-
-		// 与详情页删除按钮同一条路径：把这条供应商从草稿里去掉。
-		await act(async () => {
-			detail?.onProvidersChange((prev) => prev.filter((provider) => provider.id !== "existing"));
-		});
-
-		// 卡片的数据来自服务端下发的模型分组，草稿删除后必须立刻消失。
-		expect(card("Existing provider")).toBeUndefined();
-		expect(
-			[...container.querySelectorAll('[role="button"]')].map((node) => node.textContent),
-		).toHaveLength(2);
-
-		// 放弃更改：草稿回到快照，URL 仍指向它，于是又落回这条供应商的详情页。
-		const discard = [...container.querySelectorAll("button")].find(
-			(node) => node.textContent === text("unsavedDiscard"),
-		);
-		expect(discard).toBeDefined();
-		await click(discard as Element);
-		expect(currentCustomDetail()?.provider.id).toBe("existing");
-
-		// 退回概览，卡片回来。
-		await leaveDetail();
-		expect(card("Existing provider")).toBeDefined();
 	});
 });

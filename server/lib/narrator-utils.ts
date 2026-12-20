@@ -9,6 +9,8 @@
  *   such as `"pipeline:<base64url-json>"`.
  */
 
+import { TEAM_TRAIT } from "@shared/team-trait";
+
 // ---------------------------------------------------------------------------
 // Variant helpers
 // ---------------------------------------------------------------------------
@@ -89,12 +91,22 @@ export function isBotNarrator(raw: unknown): boolean {
 	return parseTraits(raw).includes(BOT_TRAIT);
 }
 
+/** Sender eligibility only. Each channel enforces its recipient ACL at delivery. */
+export function userSendChannel(sender?: { traits?: unknown; type?: string | null } | null) {
+	if (isBotNarrator(sender?.traits)) return "chat";
+	return sender?.type === "subagent" ? "notification" : null;
+}
+
 /**
  * Trait marking a team coordinator: the narrator that IS a project team
- * (docs/PROJECT_TEAMS-PLAN.md). Set at creation together with its `project_teams` row and
- * never toggled; forks and imports do not carry it (they have no team row).
+ * (docs/PROJECT_TEAMS-PLAN.md). Always written together with its `project_teams` row, in one
+ * transaction: at creation, when a person turns an existing session into a team, and removed
+ * with the row when a person disbands the team and keeps the session
+ * (`services/teams/team-conversion.ts`, both under `narratorTraitsLock`). Forks and imports do
+ * not carry it (they have no team row). Defined in the leaf `shared/team-trait.ts` so the
+ * session UI can read it too without pulling the team model into the DB read worker.
  */
-export const TEAM_TRAIT = "team";
+export { TEAM_TRAIT };
 
 /** Whether the given traits mark this narrator as a team coordinator. */
 export function isTeamNarrator(raw: unknown): boolean {

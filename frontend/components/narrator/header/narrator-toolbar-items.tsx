@@ -22,6 +22,7 @@ import {
 } from "@shared/narrator-toolbar";
 import {
 	IconBaselineDensityMedium,
+	IconChartDots,
 	IconDeviceDesktop,
 	IconFolder,
 	IconFolderPlus,
@@ -32,6 +33,7 @@ import {
 	IconPuzzle,
 	IconRobot,
 	IconSearch,
+	IconSitemap,
 	IconTerminal,
 	IconTextSize,
 	IconTimeline,
@@ -69,7 +71,7 @@ export interface NarratorToolbarItemDef {
 	 * resolved centrally by `useNarratorToolbarBadges`, so adding a badge means
 	 * touching one file rather than every surface that paints the toolbar.
 	 */
-	badge?: "backgroundTasks" | "browserSessions" | "userChatUnread" | "terminals";
+	badge?: "backgroundTasks" | "browserSessions" | "drawioSessions" | "userChatUnread" | "terminals";
 	/**
 	 * The entry is a self-contained control (its own Menu / picker) rather than a
 	 * panel toggle: the header renders its component directly, and it cannot be
@@ -146,6 +148,12 @@ const TOOLBAR_ITEM_DETAILS: Record<NarratorToolbarId, Omit<NarratorToolbarItemDe
 		hosts: ["dock", "drawer"],
 		badge: "browserSessions",
 	},
+	drawio: {
+		labelKey: "drawio.title",
+		icon: IconChartDots,
+		hosts: ["dock", "drawer"],
+		badge: "drawioSessions",
+	},
 	userchat: {
 		labelKey: "panelTitle",
 		namespace: "chat",
@@ -164,6 +172,11 @@ const TOOLBAR_ITEM_DETAILS: Record<NarratorToolbarId, Omit<NarratorToolbarItemDe
 		labelKey: "timeline.title",
 		icon: IconTimeline,
 		// Dock panel on desktop; a full-screen drawer on mobile (MobileToolPanelHost).
+		hosts: ["dock", "drawer"],
+	},
+	communication: {
+		labelKey: "communicationTitle",
+		icon: IconSitemap,
 		hosts: ["dock", "drawer"],
 	},
 	lodlevel: {

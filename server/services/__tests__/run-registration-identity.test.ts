@@ -21,7 +21,7 @@ import { enqueueInboxAgent } from "../agent-runtime/inbox";
 import { createMailboxStore } from "../agent-runtime/mailbox";
 import { getExecutionOwner, getRunControl } from "../agent-runtime/ownership";
 import { getRuntimePublicationService, runtimePublication } from "../agent-runtime/publication";
-import { cancelRunsBoundTo, startNarratorRun } from "../agent-runtime/run";
+import { startNarratorRun } from "../agent-runtime/run";
 import { backgroundOccupancyStore } from "../background-occupancy-store";
 import * as executor from "../narrator-executor";
 import { closePrefixSnapshotStore } from "../narrator-prefix-snapshots";
@@ -33,6 +33,7 @@ import {
 import { activeNarrators } from "../narrator-session-state";
 import { runSubagent } from "../subagent-runner";
 import { resetTraitLayerCaches } from "../trait-layer-service";
+import { settleWorkerRead } from "./file-worker-database";
 
 const A = "identity-human-a";
 const B = "identity-human-b";
@@ -54,6 +55,15 @@ const unregister = registerExternalProviderResolver({
 });
 const done = { finalText: "done", hasError: false, shouldUpdateTitle: false };
 const originalAutoContinuation = settings.agent.autoContinuationMode;
+
+function waitForAbort(signal: AbortSignal): Promise<void> {
+	return new Promise<void>((resolve) => {
+		// Worker-backed preparation may outlive the absolute deadline before the
+		// fake executor subscribes. Abort events are not replayed to late listeners.
+		if (signal.aborted) resolve();
+		else signal.addEventListener("abort", () => resolve(), { once: true });
+	});
+}
 
 beforeEach(async () => {
 	backgroundOccupancyStore.resetForTests();
@@ -131,14 +141,14 @@ function notice() {
 	const result = createMailboxStore(db).enqueue({
 		narratorId: TARGET,
 		kind: "task_notice",
-		noticeKind: "agent",
+		noticeKind: "bash",
 		sourceKey: "task-by-b",
 		text: "A background task finished",
 		projectedByteSize: 1024,
 		metadata: {
-			producerKind: "agent",
-			taskId: CALLER,
-			logicalRunId: "callers-run",
+			producerKind: "bash",
+			taskId: "identity-bash-by-b",
+			logicalRunId: "bash-run-by-b",
 			eventKind: "completed",
 			userId: B,
 		},
@@ -169,6 +179,7 @@ function callerTool(name: string, toolCallId = "identity-agent-call") {
 			status: "running",
 			executionAttempt: 1,
 			executionIdentityVersion: 1,
+			executionStartedAt: NOW,
 			createdAt: NOW,
 		})
 		.run();
@@ -236,6 +247,14 @@ test("S3 a pre-registration session wakes as its own owner", async () => {
 });
 
 test("S3 Send to an ownerless unregistered session leaves input queued and makes no model request", async () => {
+	const { ensureCommunicationNodeTx, grantFixtureNarratorWrite, seedFixtureCommunicationPeer } =
+		await import("./runtime-communication-fixtures");
+	db.transaction((tx) => {
+		ensureCommunicationNodeTx(tx, CALLER, null);
+		ensureCommunicationNodeTx(tx, TARGET, null);
+		grantFixtureNarratorWrite(tx, TARGET, A);
+		seedFixtureCommunicationPeer(tx, CALLER, TARGET, A);
+	});
 	const call = callerTool("Send", "identity-send");
 	db.insert(fileChangeExecutionSegments)
 		.values({
@@ -253,9 +272,9 @@ test("S3 Send to an ownerless unregistered session leaves input queued and makes
 		"keep this queued",
 		call,
 	);
-	await enqueueInboxAgent(delivery, delivery.text, { userId: B, createdBy: B });
 	const execute = spyOn(executor, "executeAgentLoop").mockResolvedValue(done);
 	try {
+		await enqueueInboxAgent(delivery, delivery.text, { userId: B, createdBy: B });
 		expect(await startParentInboundContinuationIfPossible(TARGET)).toEqual({ started: false });
 		expect(execute).not.toHaveBeenCalled();
 		expect(
@@ -265,13 +284,16 @@ test("S3 Send to an ownerless unregistered session leaves input queued and makes
 				.where(eq(narratorBufferedMessages.narratorId, TARGET))
 				.get(),
 		).toMatchObject({ kind: "agent_message", state: "queued" });
-		expect(stored().registration).toBeNull();
+		expect(db.select().from(narrators).where(eq(narrators.id, TARGET)).get()).toMatchObject({
+			ownerUserId: null,
+			runtimeRegistrationJson: null,
+		});
 	} finally {
 		execute.mockRestore();
 	}
 });
 
-test("S1 real foreground runSubagent uses the caller's principal in its first pass and final tool gate", async () => {
+test("S1 the independent child keeps the acting user at its first pass and final tool gate", async () => {
 	// A is driving B's shared session. Falling back to the child's own owner B
 	// would mask a missing binding.principal and omit A's user-level restriction.
 	db.update(narrators)
@@ -288,86 +310,142 @@ test("S1 real foreground runSubagent uses the caller's principal in its first pa
 		})
 		.run();
 	const call = callerTool("Agent");
-	let childId: string | undefined;
+	const caller = new AbortController();
+	const release = Promise.withResolvers<void>();
 	const execute = spyOn(executor, "executeAgentLoop").mockImplementation(async ({ config }) => {
-		childId = config.narratorId;
+		await release.promise;
+		expect(config.signal.aborted).toBe(false);
+		expect(config.model).toBe(MODEL);
 		expect(config.userId).toBe(A);
 		expect(new Set(config.disabledTools).has("Write")).toBe(true);
 		const finalGate = config.onToolExecutionFinalAuthorization;
 		if (!finalGate) throw new Error("Missing final tool gate");
+		// The gate reads traits on a Worker: settle it before Bun's .rejects matcher, which
+		// can stall a reused read Worker.
 		await expect(
-			finalGate({
-				toolUse: { name: "Write", toolUseId: "blocked-write", input: {} },
-				effectiveInput: {},
-				binding: { toolCallId: "not-started-write", attempt: 1 },
-			} as Parameters<typeof finalGate>[0]),
+			(
+				await settleWorkerRead(
+					finalGate({
+						toolUse: { name: "Write", toolUseId: "blocked-write", input: {} },
+						effectiveInput: {},
+						binding: { toolCallId: "not-started-write", attempt: 1 },
+					} as Parameters<typeof finalGate>[0]),
+				)
+			).result(),
 		).rejects.toThrow("Tool disabled by the current effective traits: Write");
 		return done;
 	});
+	let childRun: ReturnType<typeof getRunControl>;
 	try {
-		const result = await runSubagent({
+		const receipt = await runSubagent({
 			parentNarratorId: CALLER,
 			toolUseId: call.toolUseId,
+			toolCallBinding: call,
 			subagentType: "general",
 			prompt: "work",
 			cwd: process.env.HOME ?? ".",
-			signal: new AbortController().signal,
+			signal: caller.signal,
 			locale: "en",
 			userId: A,
 			model: MODEL,
 		});
-		expect(result).toContain("done");
-		expect(execute).toHaveBeenCalledTimes(1);
-		if (!childId) throw new Error("Delegation made no pass");
-		expect(
-			db.select().from(narrators).where(eq(narrators.id, childId)).get()?.runtimeRegistrationJson
-				?.run?.principal,
-		).toEqual({ userId: A });
+		const child = db
+			.select()
+			.from(narrators)
+			.where(eq(narrators.originToolCallId, call.toolCallId))
+			.get();
+		if (!child) throw new Error("No child of this Agent attempt");
+		childRun = getRunControl(child.id);
+		expect(childRun).toBeDefined();
+		expect(receipt).toContain(`nf-agent://open?id=${child.id}`);
+		expect(receipt).not.toContain("done");
+		expect(child.runtimeRegistrationJson).toMatchObject({
+			historyPlacement: { toolUseId: call.toolUseId },
+			run: { principal: { userId: A } },
+		});
+		expect(child.runtimeRegistrationJson?.run).not.toHaveProperty("cancelWith");
+		expect(child.runtimeRegistrationJson?.run).not.toHaveProperty("deliverTo");
+		caller.abort("the launching tool has already returned");
+		release.resolve();
+		expect(await childRun?.terminal).toMatchObject({
+			hasError: false,
+			interrupted: false,
+			finalText: "done",
+		});
+		expect(execute.mock.calls.map(([options]) => options.config.narratorId)).toEqual([child.id]);
 	} finally {
+		release.resolve();
+		await childRun?.terminal;
 		execute.mockRestore();
 	}
 });
 
-for (const cancellation of ["deadline", "caller"] as const) {
-	test(`A2 no deliverTo persists the binding and is stopped by its ${cancellation}`, async () => {
-		const deadlineAt = new Date(
-			Date.now() + (cancellation === "deadline" ? 200 : 30_000),
-		).toISOString();
-		const cancelWith = { narratorId: CALLER, toolCallId: "identity-bound-call", attempt: 1 };
-		let sawPass!: () => void;
-		const passStarted = new Promise<void>((resolve) => {
-			sawPass = resolve;
-		});
-		const execute = spyOn(executor, "executeAgentLoop").mockImplementation(async ({ config }) => {
-			sawPass();
-			await new Promise<void>((resolve) =>
-				config.signal.addEventListener("abort", () => resolve(), { once: true }),
-			);
-			return { ...done, aborted: true };
-		});
-		try {
-			const handle = await startNarratorRun({
-				narratorId: TARGET,
-				locale: "en",
-				text: "work",
-				binding: { principal: { userId: A }, deadlineAt, cancelWith },
-			});
-			await passStarted;
-			expect(stored().registration?.run).toMatchObject({
-				principal: { userId: A },
-				deadlineAt,
-				cancelWith,
-			});
-			expect(stored().logicalRunId).toBeTruthy();
-			expect(getRunControl(TARGET)?.binding).toEqual(stored().registration?.run);
-			if (cancellation === "caller") expect(cancelRunsBoundTo(CALLER, "cancel caller")).toBe(1);
-			expect((await handle.terminal).timedOut).toBe(cancellation === "deadline");
-			expect(db.select().from(runtimePublicationOutbox).all()).toEqual([]);
-		} finally {
-			execute.mockRestore();
+test("the executor fixture observes cancellation that preceded listener registration", async () => {
+	const cancel = new AbortController();
+	cancel.abort("deadline already elapsed during preparation");
+	await waitForAbort(cancel.signal);
+	expect(cancel.signal.aborted).toBe(true);
+});
+
+test("A2 an independent run persists and honours its own absolute deadline", async () => {
+	const deadlineAt = new Date(Date.now() + 30_000).toISOString();
+	const realSetTimeout = globalThis.setTimeout;
+	let fireDeadline: (() => void) | undefined;
+	// Preparation uses real workers and must not race a 200ms wall-clock budget.
+	// Capture only the runtime's actual deadline callback; fire it after the pass
+	// starts, leaving all other timers and the production cancellation path real.
+	const timer = spyOn(globalThis, "setTimeout").mockImplementation(((
+		callback: (...args: unknown[]) => void,
+		delay?: number,
+		...args: unknown[]
+	) => {
+		const handle = realSetTimeout(callback, delay, ...args);
+		if (callback.name === "onDeadline") {
+			expect(delay).toBeGreaterThan(0);
+			expect(delay).toBeLessThanOrEqual(30_000);
+			fireDeadline = () => {
+				clearTimeout(handle);
+				callback(...args);
+			};
 		}
+		return handle;
+	}) as typeof setTimeout);
+	let sawPass!: () => void;
+	const passStarted = new Promise<void>((resolve) => {
+		sawPass = resolve;
 	});
-}
+	const execute = spyOn(executor, "executeAgentLoop").mockImplementation(async ({ config }) => {
+		sawPass();
+		await waitForAbort(config.signal);
+		return { ...done, aborted: true };
+	});
+	try {
+		const handle = await startNarratorRun({
+			narratorId: TARGET,
+			locale: "en",
+			text: "work",
+			binding: { principal: { userId: A }, deadlineAt },
+		});
+		const control = getRunControl(TARGET);
+		expect(control).toBeDefined();
+		// The deadline is triggered only after the model pass starts.
+		// Waiting for terminal here would deadlock the deadline callback below.
+		await passStarted;
+		expect(stored().registration?.run).toMatchObject({
+			principal: { userId: A },
+			deadlineAt,
+		});
+		expect(stored().logicalRunId).toBeTruthy();
+		expect(control?.binding).toEqual(stored().registration?.run);
+		if (!fireDeadline) throw new Error("Run did not schedule its absolute deadline");
+		fireDeadline();
+		expect((await handle.terminal).timedOut).toBe(true);
+		expect(db.select().from(runtimePublicationOutbox).all()).toEqual([]);
+	} finally {
+		timer?.mockRestore();
+		execute.mockRestore();
+	}
+});
 
 test("M3 an already expired absolute deadline finishes without a model pass or tool execution", async () => {
 	db.update(narrators)
@@ -402,7 +480,6 @@ test("A7 same-id registration returns the persisted merge; a new run replaces on
 			binding: {
 				principal: { userId: A },
 				deadlineAt,
-				cancelWith: { narratorId: CALLER, toolCallId: "call", attempt: 1 },
 			},
 		})
 	).binding;
@@ -420,7 +497,6 @@ test("A7 same-id registration returns the persisted merge; a new run replaces on
 	expect(second).toMatchObject({
 		principal: { userId: B },
 		deadlineAt,
-		cancelWith: first.cancelWith,
 	});
 	const third = (
 		await publication.startRun({

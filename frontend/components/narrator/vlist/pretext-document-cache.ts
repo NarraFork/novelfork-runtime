@@ -33,6 +33,7 @@
  * `frontend/lib/shiki-token-cache.ts`.
  */
 
+import { installPretextDocumentCacheInvalidator } from "@frontend/lib/pretext-document-cache-invalidation";
 import { isNestedRow } from "../message/nested-rows";
 import type { PretextDocumentInput } from "./pretext-document-loader";
 import { onPretextSessionChange, pretextSessionEpoch } from "./pretext-session-scope";
@@ -89,7 +90,10 @@ interface CacheEntry {
  */
 function isCacheable(input: PretextDocumentInput): boolean {
 	return (
-		input.messages.length > 0 && Number.isInteger(input.messageVersion) && input.messageVersion >= 0
+		!input.hasNext &&
+		input.messages.length > 0 &&
+		Number.isInteger(input.messageVersion) &&
+		input.messageVersion >= 0
 	);
 }
 
@@ -170,6 +174,11 @@ export function createPretextDocumentCache(
 
 		write(snapshot) {
 			if (!snapshot.narratorId) return;
+			if (snapshot.input.hasNext) {
+				// A detached historical slice is not a tail snapshot; skip caching without
+				// evicting any previously cached tail for this narrator.
+				return;
+			}
 			if (!isCacheable(snapshot.input)) {
 				// An unusable snapshot must not leave a stale predecessor behind: the
 				// narrator may have just been compacted, reset or deleted.
@@ -206,6 +215,9 @@ export function createPretextDocumentCache(
 
 const sharedCache = createPretextDocumentCache();
 const unsubscribeSession = onPretextSessionChange(() => sharedCache.clear());
+const uninstallInvalidator = installPretextDocumentCacheInvalidator((narratorId) =>
+	sharedCache.invalidate(narratorId),
+);
 
 export const peekCachedPretextDocument: PretextDocumentCache["peek"] = (narratorId) => {
 	pretextSessionEpoch();
@@ -231,6 +243,7 @@ export const pretextDocumentCacheStats: PretextDocumentCache["stats"] = () => sh
 if (import.meta.hot) {
 	import.meta.hot.dispose(() => {
 		unsubscribeSession();
+		uninstallInvalidator();
 		sharedCache.clear();
 	});
 }

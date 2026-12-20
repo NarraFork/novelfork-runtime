@@ -1,50 +1,49 @@
 import { NotFoundError } from "@server/lib/errors";
-import { eventBus } from "@server/lib/event-bus";
 import { logger } from "@server/lib/logger";
-import { getSubagentType, parseSubstatus } from "@server/lib/narrator-utils";
+import { getSubagentType } from "@server/lib/narrator-utils";
 import type { Locale } from "@server/lib/prompt-i18n";
-import { isTeamMember, runDeliverToOf, teamRootOf } from "@server/lib/runtime-source";
+import { controllerOf, executionPrincipalOf, teamRootOf } from "@server/lib/runtime-source";
 import { isParentSelector, type SendDeliveryTarget } from "@shared/communication-tool";
 import { and, eq } from "drizzle-orm";
 import { db } from "../db";
 import { narratorBufferedMessages } from "../db/schema";
 import type { ToolCallBinding } from "../lib/agent/types";
 import { createAgentMessageDelivery } from "./agent-message-delivery";
+import { assignedTaskSender } from "./agent-message-task-view";
 import {
 	blockingStopReason,
 	enqueueInboxAgent,
 	type ResumableStopReason,
+	wakeInboxAfterInterruptedRun,
 	wakeInboxIfEligible,
 } from "./agent-runtime/inbox";
-import { getExecutionOwner, getRunHold } from "./agent-runtime/ownership";
-import { getRuntimePublicationService, type PublicationRun } from "./agent-runtime/publication";
-import { controlRun, wakeHeldRun } from "./agent-runtime/run";
+import { MAILBOX_LIMITS } from "./agent-runtime/limits";
+import { TaskAlreadyResolved } from "./agent-runtime/mailbox-shared";
+import type { MessageTaskAction } from "./agent-runtime/mailbox-types";
+import { getExecutionOwner, getRunControl } from "./agent-runtime/ownership";
+import type { PublicationRun } from "./agent-runtime/publication";
+import { controlRun } from "./agent-runtime/run";
 import { backgroundTaskService } from "./background-task-service";
+import {
+	assertArchivedCommunicationTargetVisible,
+	assertCommunicationSendAuthorized,
+	listCommunicationTargets,
+} from "./narrator-communication";
 import { authorizeAgentControl } from "./narrator-control";
 import { narratorService } from "./narrator-service";
-import { getSubagentFinalText } from "./narrator-session";
-import { formatRecentSubagentActivity, getRecentSubagentToolActivity } from "./subagent-activity";
-import { resolveTaskAlias, subagentMatchesSelector } from "./subagent-alias";
-import { assertRuntimeCanAwaitAgent } from "./subagent-communication-policy";
 import {
-	agentLabelFromNarrator,
-	agentMarkdownReference,
-	resolveAgentLabel,
-	shortAgentId,
-} from "./subagent-label";
+	findSubagentIdsBySelector,
+	getPersistedSubagentAliases,
+	resolveTaskAlias,
+	subagentMatchesSelector,
+} from "./subagent-alias";
+import { agentLabelFromNarrator, shortAgentId } from "./subagent-label";
 import {
 	applySubagentModelSwitch,
 	markExplicitSubagentModelPin,
 	planSubagentModelSwitch,
 	type SubagentModelSwitchPlan,
 } from "./subagent-model-switch";
-
-const TAKEN_OVER_SUBSTATUS = "taken_over";
-const isTakenOver = (narratorId: string) => !!getRunHold(narratorId);
-
-import { resolveNarratorRuntimePolicy } from "./trait-layer-service";
-
-const DEFAULT_TIMEOUT_MS = 30_000;
 
 type Narrator = Awaited<ReturnType<typeof narratorService.getById>>;
 
@@ -54,6 +53,25 @@ export interface ResolveTargetsInput {
 	ids?: string[];
 	name?: string;
 	names?: string[];
+	/**
+	 * When no addressable member matches, also accept one archived member.
+	 * Send, Await and Watch leave this unset.
+	 */
+	includeArchived?: boolean;
+	/**
+	 * ContextAsk and TeamStatus file changes. Exact id finds an archived member.
+	 * A name that matches both a live member and an archived one is ambiguous.
+	 */
+	historical?: boolean;
+	/**
+	 * Unarchive. Only archived members match. An ambiguous historical name throws.
+	 */
+	archivedOnly?: boolean;
+	/**
+	 * Resolve names in this team only. Lifecycle passes the caller's own id
+	 * (its children). TeamStatus file reports pass the reporting team's root.
+	 */
+	teamId?: string;
 }
 
 export interface SendSubagentInput extends ResolveTargetsInput {
@@ -61,25 +79,20 @@ export interface SendSubagentInput extends ResolveTargetsInput {
 	/** Navigation only; reserved IDs must be checked for actual existence before opening. */
 	onDeliveryResolved?: (target: SendDeliveryTarget & { deliveryMessageId: string }) => void;
 	onTargetsResolved?: (count: number) => void;
+	task?: string;
+	resolve?: string;
 	message: string;
 	/** Display intent only; false messages remain readable by the user. Defaults to false for Send. */
 	showToUser?: boolean;
 	doInterrupt?: boolean;
-	/**
-	 * Explicitly restart a direct child whose last turn ended with an error. Agent
-	 * messages alone never restart such a session; this is the one-call opt-in.
-	 */
+	/** Older callers explicitly requested a restart; newly accepted Send wakes an eligible child. */
 	resume?: boolean;
 	/** Switch each direct child's model for a newly accepted Send (`"parent"` follows the delegator). */
 	model?: string;
 	toolUseId: string;
 	signal: AbortSignal;
 	locale: string;
-	/**
-	 * User who triggered the sending turn. Carried onto the delivered message so
-	 * the receiving subagent resolves knowledge ACL and fast-mode "inherit"
-	 * against a real user instead of anonymous/disabled.
-	 */
+	/** Current caller principal for the existing controller-only actions, not recipient identity. */
 	userId?: string | null;
 }
 
@@ -153,8 +166,10 @@ export interface SendTargetResult extends SendDeliveryTarget {
 		| "timeout"
 		| "aborted"
 		| "cancelled"
-		| "taken_over"
 		| "blocked";
+	/** Stable original receiving message ID even when the message ref is later edited. */
+	taskId?: string;
+	receiptMessageId?: string;
 	/** `blocked` only: why the queued message cannot start the target by itself. */
 	blockedReason?: ResumableStopReason;
 	/** Model reference stored for the target by this Send's `model` switch. */
@@ -245,7 +260,8 @@ function getSelectors(input: ResolveTargetsInput): string[] {
 }
 
 /**
- * Who a caller can reach. A narrator reaches the team it belongs to (`teamParentId`: its
+ * Legacy team scope for observation/selector APIs, not ordinary Send reachability.
+ * A narrator reaches the team it belongs to (`teamParentId`: its
  * controller, or itself when nobody controls it) and the team it leads (its own children).
  * For a primary the two are the same team. A first-level subagent therefore reaches its
  * parent, its siblings and its own helpers; a helper reaches its parent and siblings.
@@ -258,26 +274,31 @@ interface CommunicationScope {
 	callerIsSubagent: boolean;
 	/** Await only: restrict targets to the caller's own children. */
 	ownChildrenOnly?: boolean;
+	/** This call resolves in one team, not every team the caller can reach. */
+	teamId?: string;
 }
 
-async function getCommunicationScope(callerNarratorId: string): Promise<CommunicationScope> {
-	const caller = await narratorService.getById(callerNarratorId);
+async function getCommunicationScope(
+	callerNarratorId: string,
+	signal?: AbortSignal,
+): Promise<CommunicationScope> {
+	const caller = await narratorService.getById(callerNarratorId, undefined, { signal });
 	const teamParentId = teamRootOf(caller);
 	return { caller, teamParentId, callerIsSubagent: teamParentId !== caller.id };
 }
 
 /** Teams a selector is resolved in: the caller's own team, then the one it leads. */
 function reachableTeamIds(scope: CommunicationScope): string[] {
+	if (scope.teamId) return [scope.teamId];
 	if (scope.ownChildrenOnly) return [scope.caller.id];
 	return scope.teamParentId === scope.caller.id
 		? [scope.caller.id]
 		: [scope.teamParentId, scope.caller.id];
 }
 
-/** The target is the caller's own child (its controller is the caller). */
+/** Display parenthood only for the explicit controller, never a peer or result recipient. */
 function isOwnChild(target: Narrator, scope: CommunicationScope): boolean {
-	const root = teamRootOf(target);
-	return root !== target.id && root === scope.caller.id;
+	return target.id !== scope.caller.id && controllerOf(target)?.narratorId === scope.caller.id;
 }
 
 function assertTargetAllowed(target: Narrator, scope: CommunicationScope) {
@@ -311,36 +332,160 @@ async function resolveAliasCandidate(selector: string, scope: CommunicationScope
 	return selector;
 }
 
-async function resolveOneTarget(selector: string, scope: CommunicationScope): Promise<Narrator> {
-	const aliasCandidate = await resolveAliasCandidate(selector, scope);
-	const direct = await narratorService.getById(aliasCandidate).catch(() => null);
-	if (direct) {
-		assertTargetAllowed(direct, scope);
-		return direct;
-	}
+function ambiguousTargetError(
+	selector: string,
+	candidates: Array<{ id: string; title?: string | null; traits?: unknown }>,
+	scope: CommunicationScope,
+): Error {
+	const lines = candidates
+		.map(
+			(c) =>
+				`- ${agentLabelFromNarrator(c, scope.teamParentId)} | ${c.title ?? "(untitled)"} ` +
+				`(id: ${shortAgentId(c.id)})`,
+		)
+		.join("\n");
+	return new Error(`Ambiguous subagent target "${selector}". Candidates:\n${lines}`);
+}
 
+function matchesExactAliasOrId(
+	candidate: { id: string; traits?: unknown },
+	selector: string,
+): boolean {
+	const normalized = selector.trim();
+	return (
+		candidate.id === normalized ||
+		getPersistedSubagentAliases(candidate.traits).includes(normalized)
+	);
+}
+
+async function findArchivedMatches(
+	selector: string,
+	scope: CommunicationScope,
+): Promise<Narrator[]> {
+	const ids = new Set<string>();
+	for (const teamId of reachableTeamIds(scope)) {
+		for (const id of await findSubagentIdsBySelector(teamId, selector, {
+			membership: "archived",
+		}))
+			ids.add(id);
+	}
+	const matches: Narrator[] = [];
+	for (const id of ids) {
+		if (scope.callerIsSubagent && id === scope.caller.id) continue;
+		const row = await narratorService.getById(id).catch(() => null);
+		if (row?.status === "archived") matches.push(row);
+	}
+	return matches;
+}
+
+async function resolveArchivedTarget(
+	selector: string,
+	scope: CommunicationScope,
+): Promise<Narrator | undefined> {
+	const matches = await findArchivedMatches(selector, scope);
+	if (matches.length === 0) return;
+	if (matches.length > 1) throw ambiguousTargetError(selector, matches, scope);
+	assertTargetAllowed(matches[0], scope);
+	return matches[0];
+}
+
+async function addressableMatches(selector: string, scope: CommunicationScope) {
 	const siblings: Awaited<ReturnType<typeof narratorService.listTeamMembers>> = [];
 	for (const teamId of reachableTeamIds(scope))
 		siblings.push(...(await narratorService.listTeamMembers(teamId)));
-	const candidates = siblings.filter((s) => {
+	return siblings.filter((s) => {
 		if (scope.callerIsSubagent && s.id === scope.caller.id) return false;
 		return subagentMatchesSelector(s, selector);
 	});
+}
+
+async function resolveHistoricalTarget(
+	selector: string,
+	scope: CommunicationScope,
+): Promise<Narrator> {
+	const trimmed = selector.trim();
+	const byId = await narratorService.getById(trimmed).catch(() => null);
+	if (byId?.id === trimmed) {
+		const root = teamRootOf(byId);
+		// A foreign id is the same answer as a missing one. Naming the session
+		// would tell the caller that the id exists and what it is called.
+		if (root === byId.id || !reachableTeamIds(scope).includes(root)) {
+			throw new Error(`No accessible subagent found for "${selector}"`);
+		}
+		if (scope.callerIsSubagent && byId.id === scope.caller.id) {
+			throw new Error("Subagents cannot target themselves");
+		}
+		return byId;
+	}
+	const live = await addressableMatches(selector, scope);
+	const archived = await findArchivedMatches(selector, scope);
+	if (live.length === 1 && archived.length === 0) {
+		const target = await narratorService.getById(live[0].id);
+		assertTargetAllowed(target, scope);
+		return target;
+	}
+	if (live.length === 0 && archived.length === 1) {
+		assertTargetAllowed(archived[0], scope);
+		return archived[0];
+	}
+	if (live.length + archived.length === 0) {
+		throw new Error(`No accessible subagent found for "${selector}"`);
+	}
+	throw ambiguousTargetError(selector, [...live, ...archived], scope);
+}
+
+async function resolveOneTarget(
+	selector: string,
+	scope: CommunicationScope,
+	options: { includeArchived?: boolean; historical?: boolean; archivedOnly?: boolean } = {},
+): Promise<Narrator> {
+	if (options.historical) return resolveHistoricalTarget(selector, scope);
+	if (options.archivedOnly) {
+		const archived = await resolveArchivedTarget(selector, scope);
+		if (!archived) throw new Error(`No accessible subagent found for "${selector}"`);
+		return archived;
+	}
+
+	const aliasCandidate = await resolveAliasCandidate(selector, scope);
+	const direct = await narratorService.getById(aliasCandidate).catch(() => null);
+	// A task row keeps the alias printed at launch. After a restore gives that
+	// agent a suffix, the row must not hide the member who still holds the name.
+	// An in-memory registry entry is the current claim and still wins.
+	if (direct && direct.status !== "archived") {
+		const normalized = selector.trim();
+		const redirected = aliasCandidate !== normalized;
+		const remembered = [scope.caller.id, ...reachableTeamIds(scope)].some((ownerId) => {
+			const hit = resolveTaskAlias(ownerId, normalized);
+			return hit !== normalized && hit === direct.id;
+		});
+		const stillOwns =
+			!redirected ||
+			direct.id === normalized ||
+			remembered ||
+			getPersistedSubagentAliases(direct.traits).includes(normalized);
+		if (stillOwns) {
+			assertTargetAllowed(direct, scope);
+			return direct;
+		}
+	}
+
+	let candidates = await addressableMatches(selector, scope);
 
 	if (candidates.length === 0) {
+		if (options.includeArchived) {
+			const archived = await resolveArchivedTarget(selector, scope);
+			if (archived) return archived;
+		}
 		throw new Error(`No accessible subagent found for "${selector}"`);
+	}
+	if (candidates.length > 1) {
+		const exact = candidates.filter((candidate) => matchesExactAliasOrId(candidate, selector));
+		if (exact.length === 1) candidates = exact;
 	}
 	if (candidates.length > 1) {
 		// Lead with the label so the model's next attempt can disambiguate with an
 		// alias instead of copying a nanoid back.
-		const lines = candidates
-			.map(
-				(c) =>
-					`- ${agentLabelFromNarrator(c, scope.teamParentId)} | ${c.title ?? "(untitled)"} ` +
-					`(id: ${shortAgentId(c.id)})`,
-			)
-			.join("\n");
-		throw new Error(`Ambiguous subagent target "${selector}". Candidates:\n${lines}`);
+		throw ambiguousTargetError(selector, candidates, scope);
 	}
 
 	const target = await narratorService.getById(candidates[0].id);
@@ -355,10 +500,15 @@ export async function resolveSubagentTargets(input: ResolveTargetsInput): Promis
 	}
 
 	const scope = await getCommunicationScope(input.callerNarratorId);
+	if (input.teamId) scope.teamId = input.teamId;
 	const resolved: Narrator[] = [];
 	const seen = new Set<string>();
 	for (const selector of selectors) {
-		const target = await resolveOneTarget(selector, scope);
+		const target = await resolveOneTarget(selector, scope, {
+			includeArchived: input.includeArchived,
+			historical: input.historical,
+			archivedOnly: input.archivedOnly,
+		});
 		if (seen.has(target.id)) continue;
 		seen.add(target.id);
 		resolved.push(target);
@@ -366,668 +516,48 @@ export async function resolveSubagentTargets(input: ResolveTargetsInput): Promis
 	return resolved;
 }
 
-function formatSubagentResult(label: string, finalText: string | null | undefined): string {
-	return `<subagent_id>${label}</subagent_id>\n\n${finalText || "(no output)"}`;
-}
-
 /**
- * Output placeholders that carry no real subagent result. When the wait ends
- * without a final result (aborted/timeout), these stand-ins must not be shown
- * as if they were the subagent's output.
+ * Archive names the addressable owner. Unarchive names the archived candidate.
+ * An exact narrator id wins either way. An ambiguous name throws.
+ * Names resolve among the caller's own children, not a sibling team that
+ * happens to reuse the alias.
  */
-const EMPTY_AWAIT_OUTPUTS = new Set([
-	"",
-	"(no output)",
-	"Await aborted.",
-	"Subagent is still running.",
-]);
-
-/**
- * Format the result text an Await sees for an agent target.
- *
- * Non-terminal statuses (aborted/running/timeout) only mean the *wait* ended —
- * the subagent keeps running in the background with its own abort controller.
- * The wording makes this explicit so the model does not assume the subagent was
- * killed, and reminds it that Await can be called again with the same id.
- *
- * `label` is what the model reads and re-uses as an Await/Send selector, so it
- * is the readable alias rather than the raw nanoid. The real narrator id travels
- * separately in the tool metadata for the frontend's session link.
- */
-export function formatAgentAwaitResult(
-	label: string,
-	status: string,
-	output: string | null,
-	recentActivity?: string,
-): string {
-	const trimmed = output?.trim() ?? "";
-	const partial = EMPTY_AWAIT_OUTPUTS.has(trimmed) ? "" : trimmed;
-	const tag = `<subagent_id>${label}</subagent_id>`;
-	const activitySection = recentActivity ? `\n\n${recentActivity}` : "";
-	switch (status) {
-		case "aborted":
-			return (
-				`${tag}\n\n` +
-				`Observation interrupted; agent ${label} is still running. Register Watch again only if another observation is useful.` +
-				(partial ? `\n\nPartial output so far:\n${partial}` : "")
-			);
-		case "running":
-		case "timeout":
-			return (
-				`${tag}\n\n` +
-				`Agent ${label} is still running — this wait timed out, not the subagent. ` +
-				`Its completion will be delivered automatically; use Watch only to register another observation. ` +
-				`Do not send a progress check or interrupt it merely because this wait expired.` +
-				activitySection +
-				(partial ? `\n\nPartial output so far:\n${partial}` : "")
-			);
-		case "timed_out":
-			return (
-				`${tag}\n\n` +
-				`Agent ${label} exceeded its execution time limit and was stopped.` +
-				(partial ? `\n\nTimeout details:\n${partial}` : "")
-			);
-		case "taken_over":
-			return (
-				`${tag}\n\n` +
-				`Agent ${label} is being taken over by the user. This is not a completed result; Watch may be registered after takeover ends.` +
-				(partial ? `\n\nOutput so far:\n${partial}` : "")
-			);
-		default:
-			return `Agent ${label} status: ${status}\n\n${formatSubagentResult(label, output)}`;
-	}
+export async function resolveAgentLifecycleTarget(
+	callerNarratorId: string,
+	selector: string,
+	action: "archive" | "unarchive",
+): Promise<string> {
+	const trimmed = selector.trim();
+	const byId = await narratorService.getById(trimmed).catch(() => null);
+	if (byId?.id === trimmed) return byId.id;
+	const targets = await resolveSubagentTargets({
+		callerNarratorId,
+		id: trimmed,
+		archivedOnly: action === "unarchive",
+		teamId: callerNarratorId,
+	});
+	return targets[0].id;
 }
 
-async function buildAwaitAgentResult(
-	scopeNarratorId: string,
-	id: string,
-	status: string,
-	output: string | null | undefined,
-	knownLabel?: string,
-	receipt?: Pick<AwaitAgentResult, "terminalResultReceived" | "publicationRun" | "sourceResultRef">,
-	knownTitle?: string | null,
-	signal?: AbortSignal,
-): Promise<AwaitAgentResult> {
-	let recentActivity: string | undefined;
-	if (status === "timeout" || status === "running") {
-		try {
-			recentActivity = formatRecentSubagentActivity(
-				await getRecentSubagentToolActivity(id, undefined, { signal }),
-			);
-		} catch (err) {
-			logger.warn("Failed to load recent subagent activity for Await timeout", {
-				subagentId: id,
-				error: err instanceof Error ? err.message : String(err),
-			});
-		}
-	}
-	const label = knownLabel ?? (await resolveAgentLabel(scopeNarratorId, id, { signal }));
-	return {
-		id,
-		label,
-		...(knownTitle ? { title: knownTitle } : {}),
-		status,
-		output: output ?? "(no output)",
-		formatted:
-			formatAgentAwaitResult(label, status, output ?? null, recentActivity) +
-			`\n\n${agentMarkdownReference(id, knownTitle || label)}`,
-		...(receipt
-			? {
-					terminalResultReceived: receipt.terminalResultReceived,
-					publicationRun: receipt.publicationRun,
-					sourceResultRef: receipt.sourceResultRef,
-				}
-			: {}),
-	};
+/** Retired agent-observation entrypoints never resolve a target or load its session. */
+const AGENT_OBSERVATION_RETIRED =
+	"Agent observation is no longer available. Results must be sent explicitly.";
+
+export async function awaitAgentResultDetailed(_opts: AwaitAgentInput): Promise<AwaitAgentResult> {
+	throw new Error(AGENT_OBSERVATION_RETIRED);
 }
 
-function settledSubagentStatus(narrator: Narrator, fallback = "completed"): string {
-	// A taken-over subagent is being operated directly by the user. Its result
-	// is not final until the user stops takeover, so report it distinctly.
-	if (isTakenOver(narrator.id)) return "taken_over";
-	const substatus = parseSubstatus(narrator.substatus);
-	if (substatus.includes("timeout")) return "timed_out";
-	if (substatus.includes("error") || narrator.errorMessage) return "failed";
-	if (substatus.includes("interrupted")) return "cancelled";
-	return fallback;
-}
-
-/**
- * Whether a subagent status/substatus pair means "this run has ended".
- *
- * `working`/`waiting` are the only non-terminal states a subagent run can sit in,
- * so anything else is a settled run. A takeover is excluded on purpose: a
- * taken-over subagent parks in `idle[taken_over]` between the user's own turns,
- * which is idle-shaped but is NOT the end of the run — its result is handed back
- * only when the user stops the takeover. Treating it as terminal would end the
- * parent's Await with a partial result while the user is still working.
- */
-function subagentRunHasSettled(
-	subagentId: string,
-	status: string,
-	substatus: string[] | undefined,
-): boolean {
-	if (status === "working" || status === "waiting") return false;
-	if (isTakenOver(subagentId)) return false;
-	// The in-memory takeover Set is authoritative, but it is cleared slightly
-	// before/after the mirrored tag depending on the path, so both are consulted.
-	if (substatus?.includes(TAKEN_OVER_SUBSTATUS)) return false;
-	return true;
-}
-
-type SubagentWaitResult = Pick<
-	AwaitAgentResult,
-	"status" | "output" | "terminalResultReceived" | "publicationRun" | "sourceResultRef"
->;
-
-interface CommittedWatchRead {
-	ownerNarratorId: string;
-	signal?: AbortSignal;
-}
-
-/** Never pair a later run lookup with an earlier assistant result. */
-async function readSubagentTerminal(
-	subagentId: string,
-	recipientId: string,
-	current: Narrator,
-	observedRunningRunId?: string | null,
-	committedObservation?: CommittedWatchRead,
-): Promise<SubagentWaitResult> {
-	const checkWatchTarget = (target: Narrator) => {
-		if (!committedObservation) return;
-		committedObservation.signal?.throwIfAborted();
-		if (!isTeamMember(target, committedObservation.ownerNarratorId)) {
-			throw new Error("Observation access was revoked.");
-		}
-	};
-	checkWatchTarget(current);
-	const run: PublicationRun | undefined = current.logicalRunId
-		? {
-				producerKind: "agent",
-				taskId: subagentId,
-				recipientId,
-				logicalRunId: current.logicalRunId,
-			}
-		: undefined;
-	// A matching narrator epoch is not proof that its last assistant belongs to
-	// that epoch: an early failed continuation may still have only the old reply.
-	// Require this run's immutable terminal source, or a post-boundary assistant
-	// after the waiter observed this same run transition from running to settled.
-	const terminalObserved = run !== undefined && observedRunningRunId === run.logicalRunId;
-	const workerRead = current.isBackground ? undefined : committedObservation;
-	const terminal = run
-		? await getRuntimePublicationService()
-				.readAgentTerminalResult(
-					run,
-					{ settledRunId: terminalObserved ? run.logicalRunId : undefined },
-					workerRead,
-				)
-				.catch((error) => {
-					if (workerRead) throw error;
-					logger.warn("Failed to read run-bound Await result", { run, error: String(error) });
-					return null;
-				})
-		: null;
-	const output =
-		terminal?.output ??
-		(run
-			? "(no output for this run)"
-			: current.isBackground && current.backgroundStatus
-				? (current.backgroundResult ?? "(no output)")
-				: await getSubagentFinalText(subagentId));
-	const latest = await narratorService.getById(subagentId);
-	checkWatchTarget(latest);
-	if (
-		current.logicalRunId !== latest.logicalRunId ||
-		(observedRunningRunId && current.logicalRunId !== observedRunningRunId) ||
-		(committedObservation &&
-			(runDeliverToOf(latest)?.narratorId ?? committedObservation.ownerNarratorId) !== recipientId)
-	) {
-		return {
-			status: "superseded",
-			output: "The observed run was replaced while its result was being read.",
-		};
-	}
-	if (isTakenOver(subagentId)) {
-		return {
-			status: "taken_over",
-			output: "The agent is under human control; this is not a completed result.",
-		};
-	}
-	const status = settledSubagentStatus(
-		current,
-		current.isBackground && current.backgroundStatus && current.backgroundStatus !== "running"
-			? current.backgroundStatus
-			: "completed",
-	);
-	const terminalResultReceived =
-		terminal !== null &&
-		status !== "taken_over" &&
-		subagentRunHasSettled(subagentId, current.status, parseSubstatus(current.substatus)) &&
-		subagentRunHasSettled(subagentId, latest.status, parseSubstatus(latest.substatus)) &&
-		current.logicalRunId === latest.logicalRunId;
-	return {
-		status,
-		output,
-		...(terminalResultReceived
-			? {
-					terminalResultReceived: true,
-					publicationRun: run,
-					sourceResultRef: terminal?.sourceResultRef,
-				}
-			: {}),
-	};
-}
-
-export async function waitForSubagentResult(opts: {
+export async function waitForSubagentResult(_opts: {
 	subagentId: string;
-	/** Recipient of the subagent's current run. */
 	recipientId: string;
 	timeoutMs?: number;
 	signal?: AbortSignal;
-	/** Watch follows one run, rather than an unrelated later continuation. */
 	expectedRunId?: string;
-	reportTakenOver?: boolean;
 	watchOwnerNarratorId?: string;
-}): Promise<SubagentWaitResult> {
-	const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-	const committedRead = (signal?: AbortSignal): CommittedWatchRead | undefined =>
-		opts.watchOwnerNarratorId ? { ownerNarratorId: opts.watchOwnerNarratorId, signal } : undefined;
-	const current = await narratorService.getById(opts.subagentId);
-	const lifecycleResult = (narrator: Narrator): SubagentWaitResult | undefined => {
-		if (opts.expectedRunId && narrator.logicalRunId !== opts.expectedRunId) {
-			return {
-				status: "superseded",
-				output: "The observed run was replaced by a later continuation.",
-			};
-		}
-		if (opts.reportTakenOver && isTakenOver(opts.subagentId)) {
-			return {
-				status: "taken_over",
-				output: "The agent is under human control; this is not a completed result.",
-			};
-		}
-	};
-	const initialLifecycle = lifecycleResult(current);
-	if (initialLifecycle) return initialLifecycle;
-	if (current.status !== "working" && current.status !== "waiting") {
-		return readSubagentTerminal(
-			opts.subagentId,
-			opts.recipientId,
-			current,
-			undefined,
-			committedRead(opts.signal),
-		);
-	}
-
-	const observedRunningRunId = current.logicalRunId;
-	return new Promise((resolve, reject) => {
-		let settled = false;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const observation = opts.watchOwnerNarratorId ? new AbortController() : undefined;
-
-		const cleanup = () => {
-			if (settled) return;
-			settled = true;
-			if (timer) clearTimeout(timer);
-			observation?.abort();
-			eventBus.off("narrator:subagent_completed", onCompleted);
-			eventBus.off("narrator:status_changed", onStatusChanged);
-			eventBus.off("narrator:deleted", onDeleted);
-			opts.signal?.removeEventListener("abort", onAbort);
-		};
-
-		let finishing = false;
-		const finish = async (_status: string) => {
-			if (settled || finishing) return;
-			finishing = true;
-			try {
-				const current = await narratorService.getById(opts.subagentId);
-				const lifecycle = lifecycleResult(current);
-				if (lifecycle) {
-					if (settled) return;
-					cleanup();
-					resolve(lifecycle);
-					return;
-				}
-				if (
-					!subagentRunHasSettled(opts.subagentId, current.status, parseSubstatus(current.substatus))
-				)
-					return;
-				const result = await readSubagentTerminal(
-					opts.subagentId,
-					opts.recipientId,
-					current,
-					observedRunningRunId,
-					committedRead(observation?.signal),
-				);
-				if (settled) return; // Interrupt/timeout wins while result reads are in flight.
-				cleanup();
-				resolve(result);
-			} catch (err) {
-				if (err instanceof NotFoundError) {
-					onDeleted({ narratorId: opts.subagentId });
-					return;
-				}
-				if (observation && !settled) {
-					cleanup();
-					reject(err);
-					return;
-				}
-				if (settled) return;
-				logger.warn("Failed to read subagent terminal result", {
-					subagentId: opts.subagentId,
-					error: String(err),
-				});
-			} finally {
-				finishing = false;
-			}
-		};
-
-		const onCompleted = (event: { narratorId: string; parentNarratorId: string }) => {
-			if (settled) return;
-			if (event.narratorId !== opts.subagentId) return;
-			void finish("completed");
-		};
-
-		/**
-		 * Second, independent wake-up source — and for some runs the ONLY one.
-		 *
-		 * `narrator:subagent_completed` is emitted by the subagent RUNNER
-		 * (`finalizeSubagent`) and by the parent-interrupt path. A subagent driven by
-		 * the generic session engine instead — which is exactly what a user takeover,
-		 * and any `resumeSubagent` continuation started from the subagent's own page,
-		 * produces — finishes inside `runAgentLoop`, which never emits it. So a parent
-		 * that called `Await` on such a child waited out its whole timeout even though
-		 * the child had settled minutes earlier, and kept re-waiting because the result
-		 * still looked pending.
-		 *
-		 * `narrator:status_changed` is emitted by every status write path
-		 * (`updateStatus` and `compareAndSetStatus` both emit unconditionally), so it
-		 * covers the engines the dedicated event does not. Both listeners are kept:
-		 * `cleanup` is idempotent and `finish` is guarded by `settled`, so whichever
-		 * arrives first wins and the other is a no-op.
-		 */
-		const onStatusChanged = (event: {
-			narratorId: string;
-			status: string;
-			substatus?: string[];
-		}) => {
-			if (settled) return;
-			if (event.narratorId !== opts.subagentId) return;
-			if (
-				!opts.expectedRunId &&
-				!opts.reportTakenOver &&
-				!subagentRunHasSettled(opts.subagentId, event.status, event.substatus)
-			)
-				return;
-			// The status carries no result text, so `finish` re-reads the row and lets
-			// `settledSubagentStatus` decide the real outcome (completed/failed/
-			// cancelled/timed_out) rather than assuming success here.
-			void finish("completed");
-		};
-
-		const onAbort = () => {
-			cleanup();
-			resolve({ status: "aborted", output: "Observation cancelled." });
-		};
-		const onDeleted = (event: { narratorId: string }) => {
-			if (settled || event.narratorId !== opts.subagentId) return;
-			cleanup();
-			resolve({
-				status: "unavailable",
-				output: "The observed agent was deleted; no result is available.",
-			});
-		};
-
-		eventBus.on("narrator:subagent_completed", onCompleted);
-		eventBus.on("narrator:status_changed", onStatusChanged);
-		eventBus.on("narrator:deleted", onDeleted);
-		if (opts.signal) {
-			if (opts.signal.aborted) {
-				onAbort();
-				return;
-			}
-			opts.signal.addEventListener("abort", onAbort, { once: true });
-		}
-		timer = setTimeout(() => {
-			cleanup();
-			resolve({ status: "timeout", output: "Subagent is still running." });
-		}, timeoutMs);
-
-		// Re-read AFTER subscribing, to close the gap the status check above opens.
-		// That check awaited a DB read, and a subagent that settled during that await
-		// emitted both of its events before either listener existed — so the wait
-		// would then run to its full timeout on a child that had already finished.
-		// Subscribing first and verifying second means every ordering is covered:
-		// settle-before-subscribe is caught here, settle-after-subscribe by the
-		// listeners, and a settle in between is caught twice (harmlessly, since
-		// `finish` is guarded by `settled`).
-		void narratorService
-			.getById(opts.subagentId)
-			.then((fresh) => {
-				if (settled) return;
-				if (
-					!lifecycleResult(fresh) &&
-					!subagentRunHasSettled(opts.subagentId, fresh.status, parseSubstatus(fresh.substatus))
-				) {
-					return;
-				}
-				void finish("completed");
-			})
-			.catch((err) => {
-				if (err instanceof NotFoundError) {
-					onDeleted({ narratorId: opts.subagentId });
-					return;
-				}
-				// A failed re-read is not a reason to end the wait: the listeners are
-				// already live, so the ordinary path still works.
-				logger.warn("Failed to re-check subagent status after subscribing to its result", {
-					subagentId: opts.subagentId,
-					error: err instanceof Error ? err.message : String(err),
-				});
-			});
-	});
-}
-
-/**
- * Build the effective wait signal and a status relabeler for an Await call.
- * When a reschedulable timeoutSignal is provided (from the Await tool), the wait
- * is bounded by the union of the parent-interrupt signal and the timeout signal,
- * and a plain "aborted" is relabeled to "timeout" when only the timeout fired.
- */
-function buildAwaitTimeoutContext(opts: AwaitAgentInput): {
-	signal: AbortSignal;
-	relabel: (status: string) => string;
-} {
-	if (!opts.timeoutSignal) {
-		return { signal: opts.signal, relabel: (status) => status };
-	}
-	const timeoutSignal = opts.timeoutSignal;
-	return {
-		signal: AbortSignal.any([opts.signal, timeoutSignal]),
-		relabel: (status) =>
-			status === "aborted" && !opts.signal.aborted && timeoutSignal.aborted ? "timeout" : status,
-	};
-}
-
-/**
- * Report a resolved Await target without ever letting that reporting break the
- * wait. The callback only drives a UI affordance, so a throwing listener must not
- * turn a working Await into a failed tool call.
- */
-function notifyTargetResolved(
-	opts: AwaitAgentInput,
-	subagentNarratorId: string,
-	title?: string | null,
-): void {
-	if (!opts.onTargetResolved || !subagentNarratorId) return;
-	try {
-		opts.onTargetResolved(subagentNarratorId, title);
-	} catch (err) {
-		logger.warn("Await target-resolved notification failed", {
-			subagentId: subagentNarratorId,
-			error: err instanceof Error ? err.message : String(err),
-		});
-	}
-}
-
-async function awaitBackgroundAgentTask(opts: AwaitAgentInput) {
-	const resolvedId = resolveTaskAlias(opts.callerNarratorId, opts.id);
-	let task = await backgroundTaskService.getById(resolvedId);
-	if (!task && resolvedId === opts.id) {
-		task = await backgroundTaskService.getByAlias(opts.id, opts.callerNarratorId);
-	}
-	if (!task) return null;
-	if (task.type !== "agent") {
-		throw new Error(`Background task "${opts.id}" is ${task.type}, not agent`);
-	}
-	if (task.parentNarratorId !== opts.callerNarratorId) {
-		throw new Error(`Background agent "${opts.id}" does not belong to this narrator`);
-	}
-
-	const subagentId = task.subagentNarratorId ?? task.id;
-	const current = await narratorService.getById(subagentId).catch(() => null);
-	notifyTargetResolved(opts, subagentId, current?.title);
-	if (current && isTakenOver(subagentId)) return null;
-	if (current && task.status !== "running" && !current.isBackground) {
-		// The background task row is from a previous run. The same subagent may have
-		// since been continued via Send, so fall through to narrator-state waiting.
-		return null;
-	}
-
-	if (opts.snapshotOnly) {
-		const running =
-			task.status === "running" || current?.status === "working" || current?.status === "waiting";
-		return {
-			id: subagentId,
-			status: running ? "running" : task.status === "timeout" ? "timed_out" : task.status,
-			output: running ? null : task.output,
-			title: current?.title ?? null,
-			terminalResultReceived: !running && task.logicalRunId !== null,
-			publicationRun: task.logicalRunId
-				? {
-						producerKind: "agent" as const,
-						taskId: subagentId,
-						logicalRunId: task.logicalRunId,
-						recipientId: task.parentNarratorId,
-					}
-				: undefined,
-		};
-	}
-	// The terminal row can restart before the waiter rechecks it. Both paths must
-	// use the same deadline signal and preserve the waiter's exact result/run receipt.
-	const { signal, relabel } = buildAwaitTimeoutContext(opts);
-	const waited = await backgroundTaskService.waitForCompletion(
-		task.id,
-		opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-		signal,
-	);
-	return {
-		id: subagentId,
-		...waited,
-		status: relabel(waited.status),
-		title: current?.title ?? null,
-	};
-}
-
-export async function awaitAgentResultDetailed(opts: AwaitAgentInput): Promise<AwaitAgentResult> {
-	// A narrator waits only for agents it launched itself: never a sibling, a parent or
-	// another tree's agent. For a primary this is its whole team, as before.
-	const scope: CommunicationScope = {
-		...(await getCommunicationScope(opts.callerNarratorId)),
-		ownChildrenOnly: true,
-	};
-	scope.teamParentId = scope.caller.id;
-	assertRuntimeCanAwaitAgent(
-		await resolveNarratorRuntimePolicy(scope.caller.id, opts.userId ?? null),
-	);
-
-	const background = await awaitBackgroundAgentTask(opts);
-	if (background) {
-		return buildAwaitAgentResult(
-			scope.teamParentId,
-			background.id,
-			background.status,
-			background.output,
-			undefined,
-			background,
-			background.title,
-			opts.signal,
-		);
-	}
-
-	const target = await resolveOneTarget(opts.id, scope);
-	// Announce the target before waiting: every branch below may block for the full
-	// timeout, and the UI needs this id to offer "open session" meanwhile.
-	notifyTargetResolved(opts, target.id, target.title);
-	// The narrator row is in hand, so the label needs no extra query.
-	const label = agentLabelFromNarrator(target, scope.teamParentId);
-	// The result belongs to whoever the target's current run delivers to.
-	const recipientId = runDeliverToOf(target)?.narratorId ?? scope.teamParentId;
-	const build = (
-		status: string,
-		output: string | null | undefined,
-		receipt?: Pick<
-			AwaitAgentResult,
-			"terminalResultReceived" | "publicationRun" | "sourceResultRef"
-		>,
-	) =>
-		buildAwaitAgentResult(
-			scope.teamParentId,
-			target.id,
-			status,
-			output,
-			label,
-			receipt,
-			target.title,
-			opts.signal,
-		);
-	// Every background run is projected by a task row (creation, detach, recovery and
-	// each later run of the session), handled above; the session row alone never
-	// settles a background wait.
-	if (target.status === "working" || target.status === "waiting") {
-		// If the subagent is being taken over by the user, do not block waiting for
-		// a result that only arrives when takeover ends. Report it immediately.
-		if (isTakenOver(target.id)) {
-			return build(
-				"taken_over",
-				"The agent is under human control; this is not a completed result.",
-			);
-		}
-		if (opts.snapshotOnly) {
-			return build("running", null, {
-				publicationRun: target.logicalRunId
-					? {
-							producerKind: "agent",
-							taskId: target.id,
-							logicalRunId: target.logicalRunId,
-							recipientId,
-						}
-					: undefined,
-			});
-		}
-		const { signal, relabel } = buildAwaitTimeoutContext(opts);
-		const waited = await waitForSubagentResult({
-			subagentId: target.id,
-			recipientId,
-			timeoutMs: opts.timeoutMs,
-			signal,
-		});
-		return build(relabel(waited.status), waited.output, waited);
-	}
-	const terminal = await readSubagentTerminal(
-		target.id,
-		recipientId,
-		target,
-		undefined,
-		opts.snapshotOnly ? { ownerNarratorId: scope.caller.id, signal: opts.signal } : undefined,
-	);
-	return build(terminal.status, terminal.output, terminal);
-}
-
-export async function awaitAgentResult(opts: AwaitAgentInput): Promise<string> {
-	return (await awaitAgentResultDetailed(opts)).formatted;
+}): Promise<
+	Pick<AwaitAgentResult, "status" | "output" | "terminalResultReceived" | "publicationRun">
+> {
+	throw new Error(AGENT_OBSERVATION_RETIRED);
 }
 
 export { isParentSelector };
@@ -1037,144 +567,166 @@ function callerSubagentType(caller: Narrator): string {
 	return getSubagentType(caller.variant) ?? "subagent";
 }
 
-/**
- * Prefix a sibling/child-bound message with a sender label so the recipient can
- * tell who sent it. User-typed buffer messages (entered on the subagent page)
- * bypass this path and are unaffected.
- */
+/** A communication relation does not imply a delegation or control relationship. */
 function withSenderPrefix(
 	caller: Narrator,
-	callerIsSubagent: boolean,
+	asParent: boolean,
 	message: string,
 	locale: Locale,
 ): string {
 	const isZh = locale === "zh-CN";
-	if (callerIsSubagent) {
-		// Stays synchronous: the caller's own row carries its alias/title, so no
-		// query is needed to name the sender readably.
-		const name = caller.title?.trim() || agentLabelFromNarrator(caller);
-		const label = isZh
-			? `[来自同级子代理"${name}"（${callerSubagentType(caller)}）的消息]`
-			: `[Message from sibling subagent "${name}" (${callerSubagentType(caller)})]`;
-		return `${label}\n${message}`;
-	}
-	const label = isZh ? "[来自父叙述者的消息]" : "[Message from the parent narrator]";
+	const name = JSON.stringify(caller.title?.trim() || agentLabelFromNarrator(caller));
+	const label = asParent
+		? isZh
+			? "[来自父叙述者的消息]"
+			: "[Message from the parent narrator]"
+		: isZh
+			? `[来自会话 ${name} 的消息（id: ${caller.id}）]`
+			: `[Message from session ${name} (id: ${caller.id})]`;
 	return `${label}\n${message}`;
 }
 
-/**
- * Deliver a subagent → parent (team root) progress report. A working/waiting parent
- * drains the report at its next sidecar boundary; an idle parent is woken.
- */
-async function deliverSubagentMessageToParent(
-	input: SendSubagentInput,
-	scope: CommunicationScope,
-): Promise<SendTargetResult> {
-	const parentId = scope.teamParentId;
-	const parent = await narratorService.getById(parentId).catch(() => null);
-	if (!parent) {
-		return { id: parentId, status: "failed", error: "Parent narrator not found" };
-	}
-	if (parent.status === "archived") {
-		return { id: parentId, title: parent.title, status: "failed", error: "Parent is archived" };
-	}
-
-	// Send is an addressable tool row. The latest text message may be several
-	// calls earlier (or absent entirely), so preserve the exact invocation instead.
-	const delivery = createAgentMessageDelivery(
-		parentId,
-		{
-			id: scope.caller.id,
-			title: scope.caller.title,
-			label: agentLabelFromNarrator(scope.caller, parentId),
-			type: callerSubagentType(scope.caller),
-			isParent: false,
-		},
-		input.toolUseId,
-		input.message,
-		input.toolCallBinding,
-		input.showToUser ?? false,
-	);
-	const accepted = await enqueueInboxAgent(delivery, input.message, {
-		channel: "parent",
-		userId: input.userId ?? null,
-		createdBy: input.userId ?? null,
-	});
-	if (accepted.delivery.state === "cancelled" || accepted.delivery.state === "failed")
-		throw new Error(`Previous delivery is ${accepted.delivery.state}; explicit retry is required`);
-
-	notifyDeliveryResolved(input, parentId, delivery.recipientMessageId, parent.title, delivery);
-
-	// Wake the parent only when idle; a working/waiting parent drains the queue
-	// at its next after_tools sidecar boundary.
-	const started =
-		accepted.delivery.state === "queued" && !getExecutionOwner(parentId)
-			? await wakeInboxIfEligible(parentId, input.locale as Locale)
-			: false;
-
-	return {
-		id: parentId,
-		title: parent.title,
-		status: started ? "started" : "queued",
-		deliveryMessageId: delivery.recipientMessageId,
-		...stableSendCoordinates(parentId, delivery.recipientMessageId, delivery),
-	};
+/** Send's parent alias names the original delegator, not a current result recipient. */
+function sendParentId(scope: CommunicationScope): string | null {
+	return scope.caller.type === "subagent" ? scope.caller.parentNarratorId : null;
 }
 
-/** Resolve every Send destination before delivery; parent/main are reserved, not sibling aliases. */
+async function resolveSendName(
+	selector: string,
+	scope: CommunicationScope,
+	signal?: AbortSignal,
+): Promise<Narrator> {
+	// The local registry can supply candidate IDs, not authority. Persisted names
+	// are matched against current narrator selectors, not historical task aliases.
+	const activeAliasIds = uniqueStrings(
+		[...new Set([scope.caller.id, ...reachableTeamIds(scope)])]
+			.map((ownerId) => resolveTaskAlias(ownerId, selector))
+			.filter((id) => id !== selector),
+	);
+	const matches = await listCommunicationTargets(scope.caller.id, {
+		limit: 5,
+		signal,
+		selector: { name: selector, activeAliasIds },
+	});
+	const best = matches[0];
+	if (!best) {
+		throw new Error(
+			`No accessible communication target found for "${selector}"; use a full narrator ID`,
+		);
+	}
+	// The reader reserves the first slot for a matching bare handle, then ranks
+	// the remaining rows. A different active (0) or persisted (1) alias conflicts
+	// with that handle; without a handle, the existing alias priorities apply.
+	const alternatives = matches
+		.slice(1)
+		.filter(
+			({ selectorRank }) =>
+				selectorRank === best.selectorRank ||
+				(best.matchesBareHandle && (selectorRank === 0 || selectorRank === 1)),
+		);
+	if (alternatives.length) {
+		const lines = [best, ...alternatives]
+			.map((candidate) => `- ${candidate.title ?? "(untitled)"} (id: ${candidate.id})`)
+			.join("\n");
+		throw new Error(
+			`Ambiguous communication target "${selector}". Use a full narrator ID:\n${lines}`,
+		);
+	}
+	return narratorService.getById(best.id, undefined, { signal });
+}
+
+/**
+ * Resolve and authorize the whole Send before delivery. The legacy team selector
+ * above still serves observation and control; a communication peer grants neither.
+ */
 async function resolveSendTargets(
-	input: SendSubagentInput,
+	input: ResolveTargetsInput & { signal?: AbortSignal },
 	scope: CommunicationScope,
 ): Promise<Narrator[]> {
 	const selectors = getSelectors(input);
 	if (!selectors.length) throw new Error("At least one target id/name is required");
 	const targets = new Map<string, Narrator>();
 	for (const selector of selectors) {
-		const targetsParent =
-			scope.callerIsSubagent && (isParentSelector(selector) || selector === scope.teamParentId);
-		// The parent is the caller's controller: a primary, or for a helper the subagent
-		// that launched it.
-		const target = targetsParent
-			? await narratorService.getById(scope.teamParentId)
-			: await resolveOneTarget(selector, scope);
+		input.signal?.throwIfAborted();
+		let target: Narrator;
+		let exactArchived = false;
+		if (isParentSelector(selector)) {
+			const parentId = sendParentId(scope);
+			if (!parentId) throw new Error("This narrator has no parent destination");
+			target = await narratorService.getById(parentId, undefined, { signal: input.signal });
+		} else {
+			// IDs are authoritative; only a not-found result may fall through to names.
+			const byId = await narratorService
+				.getById(selector, undefined, { signal: input.signal })
+				.catch((error) => {
+					if (error instanceof NotFoundError) return null;
+					throw error;
+				});
+			exactArchived = byId?.status === "archived";
+			target = byId ?? (await resolveSendName(selector, scope, input.signal));
+		}
+		if (target.id === scope.caller.id) throw new Error("Narrators cannot send to themselves");
+		input.signal?.throwIfAborted();
+		if (exactArchived) await assertArchivedCommunicationTargetVisible(scope.caller.id, target.id);
+		else await assertCommunicationSendAuthorized(scope.caller.id, target.id);
+		input.signal?.throwIfAborted();
 		targets.set(target.id, target);
 	}
 	return [...targets.values()];
 }
 
-function blockedSendNote(
-	label: string,
-	reason: ResumableStopReason,
-	resumeRequested: boolean,
-): string {
-	if (reason === "user_interrupt")
-		return (
-			`Sent to ${label}, but it is NOT running: the user stopped its last turn, so agent ` +
-			"messages do not restart it" +
-			(resumeRequested ? " and resume=true cannot override the user's stop" : "") +
-			". The message stays queued (visible on its page) until the user resumes it; " +
-			"do not assume it has been read."
-		);
-	return (
-		`Sent to ${label}, but it is NOT running: its last turn ended with an error, so agent ` +
-		"messages do not restart it automatically. The message stays queued (visible on its " +
-		"page) and has not been read. Send again with resume=true to restart it (optionally " +
-		"with model=... to switch its model first), or ask the user to resume it."
+/** Shared by Send preflights only; deliberately separate from resolveSubagentTargets. */
+export async function resolveCommunicationSendTargets(
+	input: ResolveTargetsInput & { signal?: AbortSignal },
+): Promise<Narrator[]> {
+	return resolveSendTargets(
+		input,
+		await getCommunicationScope(input.callerNarratorId, input.signal),
 	);
+}
+
+/** A task ID identifies the original recipient message, not a mutable ref or a tool use. */
+async function taskSendRoute(
+	input: SendSubagentInput,
+): Promise<{ route: ResolveTargetsInput; task?: MessageTaskAction }> {
+	if (input.task !== undefined && input.resolve !== undefined)
+		throw new Error("task and resolve are mutually exclusive");
+	if (input.resolve !== undefined) {
+		if (!input.resolve.trim())
+			throw new Error("resolve requires the original receiving message ID");
+		if (getSelectors(input).length)
+			throw new Error("resolve addresses the original sender; omit agent targets");
+		const senderId = await assignedTaskSender(input.callerNarratorId, input.resolve, input.signal);
+		if (!senderId) throw new Error("Task not found for this recipient");
+		return {
+			route: { callerNarratorId: input.callerNarratorId, id: senderId },
+			task: { kind: "resolve", sourceMessageId: input.resolve },
+		};
+	}
+	if (
+		input.task !== undefined &&
+		(!input.task.trim() || Buffer.byteLength(input.task) > MAILBOX_LIMITS.agentBodyBytes)
+	)
+		throw new Error("task must be non-empty and at most 256 KiB");
+	return { route: input, task: input.task ? { kind: "assign", text: input.task } : undefined };
 }
 
 export async function sendSubagentMessageDetailed(
 	input: SendSubagentInput,
 ): Promise<SendSubagentResult> {
-	const scope = await getCommunicationScope(input.callerNarratorId);
+	const scope = await getCommunicationScope(input.callerNarratorId, input.signal);
 
 	// Resolve and authorize the WHOLE call before any enqueue or interrupt.
-	// Reaching a target (step 4 owns that rule) is not control: an interrupt additionally
-	// needs the target's registered controller grant for "steer".
-	const targets = await resolveSendTargets(input, scope);
+	// Reaching a target is not control: an interrupt additionally needs the
+	// target's registered controller grant for "steer".
+	const { route, task } = await taskSendRoute(input);
+	const targets = await resolveSendTargets({ ...route, signal: input.signal }, scope);
+	// Exact archived IDs can fail individually without aborting live recipients.
+	const deliverable = targets.filter((target) => target.status !== "archived");
 	const modelRequest = input.model?.trim() ? input.model : undefined;
-	if (input.doInterrupt || input.resume || modelRequest !== undefined) {
-		for (const target of targets)
+	const wantsControl = !!(input.doInterrupt || input.resume || modelRequest);
+	if (wantsControl) {
+		for (const target of deliverable)
 			await authorizeAgentControl({
 				callerNarratorId: scope.caller.id,
 				targetNarratorId: target.id,
@@ -1182,14 +734,10 @@ export async function sendSubagentMessageDetailed(
 				userId: input.userId ?? null,
 			});
 	}
-	// Validated for every target before anything is written, like the grant above.
+	// Validated for every deliverable target before anything is written, like the grant above.
 	const modelPlans = new Map<string, SubagentModelSwitchPlan>();
 	if (modelRequest !== undefined) {
-		for (const target of targets) {
-			if (isTakenOver(target.id))
-				throw new Error(
-					`Agent ${agentLabelFromNarrator(target, teamRootOf(target))} is taken over by the user; its model cannot be changed now.`,
-				);
+		for (const target of deliverable) {
 			modelPlans.set(
 				target.id,
 				await planSubagentModelSwitch(target, modelRequest, input.userId ?? null),
@@ -1207,62 +755,48 @@ export async function sendSubagentMessageDetailed(
 	for (const target of targets) {
 		// Readable name for every message about this target, refreshed from `fresh`
 		// below once it is loaded.
-		let label = agentLabelFromNarrator(target, teamRootOf(target));
+		const toParent = target.id === sendParentId(scope);
+		let label = toParent ? "parent" : agentLabelFromNarrator(target, teamRootOf(target));
 		try {
-			if (scope.callerIsSubagent && target.id === scope.teamParentId) {
-				label = "parent";
-				const delivered = await deliverSubagentMessageToParent(input, scope);
-				targetResults.push({ ...delivered, label });
-				sections.push(
-					delivered.status === "failed"
-						? `Failed to send to parent: ${delivered.error}`
-						: delivered.status === "started"
-							? "Sent to parent; its next eligible turn was scheduled."
-							: "Sent to parent; queued at a safe input boundary (reading not guaranteed).",
-				);
-				continue;
+			input.signal.throwIfAborted();
+			const fresh = await narratorService.getById(target.id, undefined, { signal: input.signal });
+			if (fresh.status === "archived") throw new Error("Target narrator is archived");
+			await assertCommunicationSendAuthorized(scope.caller.id, fresh.id);
+			if (!toParent) label = agentLabelFromNarrator(fresh, teamRootOf(fresh));
+			// Preflight skipped control for an archived ID. A restored target must
+			// pass the live Send gate and the same steer checks as any recipient.
+			if (wantsControl && target.status === "archived") {
+				await authorizeAgentControl({
+					callerNarratorId: scope.caller.id,
+					targetNarratorId: fresh.id,
+					action: "steer",
+					userId: input.userId ?? null,
+				});
+				if (modelRequest !== undefined && !modelPlans.has(fresh.id)) {
+					modelPlans.set(
+						fresh.id,
+						await planSubagentModelSwitch(fresh, modelRequest, input.userId ?? null),
+					);
+				}
 			}
 
-			const fresh = await narratorService.getById(target.id);
-			assertTargetAllowed(fresh, scope);
-			label = agentLabelFromNarrator(fresh, teamRootOf(fresh));
-			// A subagent writing to its own helper speaks as that helper's parent.
-			const asParent = !scope.callerIsSubagent || isOwnChild(fresh, scope);
-			if (fresh.status === "archived") {
-				throw new Error("Target subagent is archived");
-			}
-
-			// A taken-over subagent is driven by the user like an independent narrator, and
-			// an independent narrator still receives its team's messages. Rejecting the Send
-			// here (the old behaviour) silently dropped the parent's instruction: the model
-			// was told "cannot be driven right now" and nothing was ever queued. The message
-			// is delivered through the ordinary paths below instead — buffered into a running
-			// turn, or waking the suspended runner — and the takeover itself is untouched,
-			// so the subagent parks in `taken_over` again when that turn ends.
-			//
-			// What the parent may NOT do is cut into the user's turn: `doInterrupt` would stop
-			// work the user is steering, so it is ignored for a taken-over target.
-			const takenOver = isTakenOver(fresh.id);
-			const takeoverNote = takenOver
-				? ` Agent ${label} is taken over by the user: it will handle this message and then` +
-					" wait for the user again; its final result arrives after the user stops the takeover."
-				: "";
-			const interruptTarget = input.doInterrupt && !takenOver;
+			const asParent = isOwnChild(fresh, scope);
 			const running = fresh.status === "working" || fresh.status === "waiting";
 
 			// Prefix sibling/child-bound messages with a sender label so the recipient
 			// can tell who sent it (user-typed page messages bypass this path entirely).
-			const deliveredMessage = withSenderPrefix(
-				scope.caller,
-				!asParent,
-				input.message,
-				input.locale as Locale,
-			);
+			const body =
+				task?.kind === "assign" && input.message !== task.text
+					? `${input.message}\n\nTask: ${task.text}`
+					: input.message;
+			const deliveredMessage = toParent
+				? body
+				: withSenderPrefix(scope.caller, asParent, body, input.locale as Locale);
 			// Keep display identity/body separate from unchanged model-facing text.
 			const senderIdentity = {
 				id: scope.caller.id,
 				title: scope.caller.title,
-				label: agentLabelFromNarrator(scope.caller, scope.teamParentId),
+				label: agentLabelFromNarrator(scope.caller, toParent ? fresh.id : scope.teamParentId),
 				type: scope.callerIsSubagent ? callerSubagentType(scope.caller) : null,
 				isParent: asParent,
 			};
@@ -1270,13 +804,21 @@ export async function sendSubagentMessageDetailed(
 				fresh.id,
 				senderIdentity,
 				input.toolUseId,
-				input.message,
+				body,
 				input.toolCallBinding,
 				input.showToUser ?? false,
 			);
-			const accepted = await enqueueInboxAgent(delivery, deliveredMessage, {
-				createdBy: input.userId ?? null,
-				...(!running && { userId: input.userId ?? null }),
+			input.signal.throwIfAborted();
+			const taskHint =
+				task?.kind === "assign"
+					? `\nTask ID: ${delivery.recipientMessageId}. When finished, Send({resolve: "${delivery.recipientMessageId}", message: "…"}).`
+					: task?.kind === "resolve"
+						? `\nCompletion receipt for task ${task.sourceMessageId}.`
+						: "";
+			const accepted = await enqueueInboxAgent(delivery, deliveredMessage + taskHint, {
+				channel: toParent ? "parent" : "buffer",
+				messageTask: task,
+				createdBy: executionPrincipalOf(scope.caller)?.userId ?? null,
 			});
 			if (accepted.delivery.state === "cancelled" || accepted.delivery.state === "failed")
 				throw new Error(
@@ -1305,90 +847,79 @@ export async function sendSubagentMessageDetailed(
 				}
 			}
 
-			if (running) {
-				// The run may have ended while this was being queued; the ordinary wake
-				// rechecks ownership, so a still-live run simply adopts it at its boundary.
-				if (!duplicate)
-					void wakeInboxIfEligible(fresh.id, input.locale as Locale).catch((error) =>
-						logger.warn("Queued Send wake deferred", {
+			const stopReason = blockingStopReason(fresh.lastStopReason);
+			// Only a newly accepted direct Send may restart a stopped subagent. A receipt
+			// replay and an unrelated publication are not fresh wake authority.
+			const wakeOptions =
+				fresh.type === "subagent" ? { resumeStopped: ["error", "user_interrupt"] as const } : {};
+			let started = false;
+			let interrupted: boolean | undefined;
+			if (!duplicate && accepted.delivery.state === "queued") {
+				const interruptedRun = running && input.doInterrupt ? getRunControl(fresh.id) : undefined;
+				if (running && input.doInterrupt)
+					interrupted = await controlRun(fresh.id, { kind: "interrupt" });
+				const wake = () =>
+					wakeInboxIfEligible(fresh.id, input.locale as Locale, wakeOptions).catch((error) => {
+						logger.warn("Accepted mailbox input awaits eligible wake", {
 							narratorId: fresh.id,
 							error: String(error),
-						}),
-					);
-				let interruptNote = takeoverNote;
-				let interrupted: boolean | undefined;
-				if (interruptTarget && !duplicate) {
-					interrupted = await controlRun(fresh.id, { kind: "stop" });
-					interruptNote = interrupted
-						? " Interrupted foreground subagent."
-						: " Target is not an interruptible foreground subagent.";
-				} else if (input.doInterrupt && takenOver) {
-					interruptNote += " doInterrupt was ignored because the user is driving this subagent.";
-				}
-				sections.push(`Sent to ${label}; message queued.${modelNote}${interruptNote}`);
-				targetResults.push({
-					id: fresh.id,
-					label,
-					title: fresh.title,
-					status: "queued",
-					deliveryMessageId,
-					...stableSendCoordinates(fresh.id, deliveryMessageId, delivery),
-					...(appliedModel && { model: appliedModel }),
-					interrupted,
-				});
-				notifyDeliveryResolved(input, fresh.id, deliveryMessageId, fresh.title, delivery);
-				continue;
-			}
-
-			// Agent messages never restart a failed or user-stopped session by themselves;
-			// `resume` is the explicit opt-in, and only for a failure (the user's stop stands).
-			const stopped = takenOver ? null : blockingStopReason(fresh.lastStopReason);
-			const resumeRequested = input.resume === true && stopped === "error";
-			let wakeFailed = false;
-			if (accepted.delivery.state === "queued") {
-				// The ordinary wake of any idle session: a held run is woken in place, an
-				// idle session starts a run that adopts the message in order. The sender's
-				// identity is the message author only, never the recipient's principal.
-				try {
-					wakeFailed =
-						!wakeHeldRun(fresh.id) &&
-						!(await wakeInboxIfEligible(
-							fresh.id,
-							input.locale as Locale,
-							resumeRequested ? { resumeStopped: ["error"] } : {},
-						));
-				} catch (error) {
-					wakeFailed = true;
-					logger.warn("Accepted mailbox input awaits eligible wake", {
-						narratorId: fresh.id,
-						error: String(error),
+						});
+						return false;
 					});
+				if (interrupted && interruptedRun) {
+					wakeInboxAfterInterruptedRun(
+						fresh.id,
+						interruptedRun.terminal,
+						input.locale as Locale,
+						wakeOptions,
+					);
+				} else if (!getExecutionOwner(fresh.id)) {
+					if (running) void wake();
+					else started = await wake();
 				}
-			} else wakeFailed = true;
-			const blockedReason = wakeFailed && stopped && !resumeRequested ? stopped : undefined;
-			const outcome = blockedReason
-				? blockedSendNote(label, blockedReason, input.resume === true)
-				: wakeFailed
-					? resumeRequested
-						? `Sent to ${label}; resume was requested but it cannot start right now, so the message stays queued for its next eligible turn.`
-						: `Sent to ${label}; durable message retained for the next eligible turn.`
-					: resumeRequested
-						? `Sent to ${label}; resumed after its failed last turn and started asynchronously.`
-						: `Sent to ${label}; subagent started asynchronously.`;
-			sections.push(outcome + modelNote + takeoverNote);
+			}
+			const sourceMessageId = accepted.delivery.recipientMessageId;
+			const taskId =
+				task?.kind === "assign" ? (sourceMessageId ?? undefined) : task?.sourceMessageId;
+			const receiptMessageId =
+				task?.kind === "resolve" ? (sourceMessageId ?? undefined) : undefined;
+			const blockedReason =
+				!started && stopReason && (duplicate || fresh.type !== "subagent") ? stopReason : undefined;
+			sections.push(
+				`Sent to ${label}; ${started ? "session started asynchronously" : "queued at a safe input boundary (reading not guaranteed)"}.${modelNote}` +
+					(interrupted ? " Interrupted current turn." : "") +
+					(taskId ? ` Task ID: ${taskId}.` : "") +
+					(receiptMessageId ? ` Receipt: ${receiptMessageId}.` : ""),
+			);
 			targetResults.push({
 				id: fresh.id,
 				label,
 				title: fresh.title,
-				status: blockedReason ? "blocked" : wakeFailed ? "queued" : "started",
-				...(blockedReason && { blockedReason }),
-				...(appliedModel && { model: appliedModel }),
-				...(resumeRequested && !wakeFailed && { resumed: true }),
+				status: started ? "started" : blockedReason ? "blocked" : "queued",
 				deliveryMessageId,
 				...stableSendCoordinates(fresh.id, deliveryMessageId, delivery),
+				...(appliedModel && { model: appliedModel }),
+				...(interrupted !== undefined && { interrupted }),
+				...(started && input.resume && stopReason && { resumed: true }),
+				...(blockedReason && { blockedReason }),
+				...(taskId && { taskId }),
+				...(receiptMessageId && { receiptMessageId }),
 			});
 			notifyDeliveryResolved(input, fresh.id, deliveryMessageId, fresh.title, delivery);
 		} catch (err) {
+			if (err instanceof TaskAlreadyResolved && task?.kind === "resolve") {
+				sections.push(err.message);
+				targetResults.push({
+					id: target.id,
+					label,
+					title: target.title,
+					status: "completed",
+					taskId: task.sourceMessageId,
+					receiptMessageId: err.receiptMessageId,
+					deliveryMessageId: err.receiptMessageId,
+				});
+				continue;
+			}
 			const error = err instanceof Error ? err.message : String(err);
 			sections.push(`Failed to send to ${label}: ${error}`);
 			targetResults.push({

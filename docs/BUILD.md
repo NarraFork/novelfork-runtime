@@ -39,7 +39,7 @@ bun run build:linux-arm64
 
 `bun run start` 先构建本机单文件运行产物，再从该产物启动后端。
 主程序、Worker、迁移及原生依赖固定在同一次构建中；启动后对源码执行 rebase，不会改变后续新建 Worker 使用的代码。它要求先构建整站前端，并将 `dist/frontend` 嵌入产物。
-`bun run start:dev` 默认不构建冻结后端，而是在 production 模式运行源码后端，同时启动源码 Vite。后端默认 7778 直接读取磁盘上的 `dist/frontend`，因此执行 `bun run build` 后无需重启后端即可看到新前端；Vite 热重载入口为 41221。
+`bun run start:dev` 默认不构建冻结后端，而是在 production 模式运行源码后端（不启用后端热更新，后端源码变更需手动重启），同时启动支持热更新的源码 Vite。后端默认 7778 直接读取磁盘上的 `dist/frontend`，因此执行 `bun run build` 后无需重启后端即可看到新前端；Vite 热重载入口为 41221。
 显式 `dev` / `dev:all` / `dev:cold` 仍是源码开发模式，不提供 `start` 的运行隔离。
 
 `start` 的构建不会发布版本，也不会重启或接管已有服务。迁移由新后端取得实例锁后使用内嵌材料执行，不再在启动前单独运行源码迁移；`start:dev` 则在启动源码后端前执行源码迁移。
@@ -119,7 +119,7 @@ make build-alpha VERSION=0.9.16-alpha.2 ARCHIVE_DIR="$HOME/private-builds" BUN=b
 
 主入口和所有显式编译的 worker 共享同一配置。前端仍按原 Vite 配置构建，不因后端诊断配置新增公开 sourcemap，也不改变二进制 metadata schema。
 
-构建和验证使用根目录 `packageManager` 固定的 Bun **1.4.3**，先运行所选 Bun 的 `--version`，并保证子进程沿用同一可执行文件。`--compile` 隐含 production 默认行为，因此诊断能力不能仅凭移除 `--minify` 推断。[tests/scripts/build-profile.test.ts](../tests/scripts/build-profile.test.ts) 用真实 compile fixture 验证函数/类名称、主入口与 worker 原始文件行号，以及 CPU profile 中命名热函数的有效采样；运行前设置独立 `HOME`、`NARRAFORK_HOME`、`TMPDIR/TMP/TEMP` 和 `NARRAFORK_ALLOW_MULTIPLE=1`，使用固定 Bun 执行 `test --isolate ./tests/scripts/build-profile.test.ts`。
+构建和验证使用根目录 `packageManager` 固定的 Bun **1.4.5**，先运行所选 Bun 的 `--version`，并保证子进程沿用同一可执行文件。`--compile` 隐含 production 默认行为，因此诊断能力不能仅凭移除 `--minify` 推断。[tests/scripts/build-profile.test.ts](../tests/scripts/build-profile.test.ts) 用真实 compile fixture 验证函数/类名称、主入口与 worker 原始文件行号，以及 CPU profile 中命名热函数的有效采样；运行前设置独立 `HOME`、`NARRAFORK_HOME`、`TMPDIR/TMP/TEMP` 和 `NARRAFORK_ALLOW_MULTIPLE=1`，使用固定 Bun 执行 `test --isolate ./tests/scripts/build-profile.test.ts`。
 
 普通 compile 的 sourcemap 嵌入二进制，可用于异常堆栈的源码定位；测试删除相邻源文件和 `.map` 后仍验证映射。编译器另行生成的后端 `.map` 副产物只保留在私有构建目录，不放入 `dist/frontend/` 或公开分发。嵌入 map 的诊断二进制本身也可能包含源码，应按敏感构建产物保管。
 

@@ -31,7 +31,9 @@
  */
 
 import { normalizeFileReferenceContext } from "@shared/file-reference-context";
+import type { ModelTraceResultBlock } from "@shared/modeltrace-result";
 import { type PlanTreeView, planTreeViewSignature } from "@shared/outline-plan-tree";
+import { prepareModelTraceResult } from "./measure/measure-modeltrace-result";
 import type { MeasuredElement } from "./prepared-block";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -263,6 +265,13 @@ export function buildCacheKey(
 export function extractDataRevision(data: unknown): string | undefined {
 	if (data == null || typeof data !== "object") return undefined;
 	const d = data as Record<string, unknown>;
+	if (d.type === "modeltrace_result") {
+		// A streamed slot update may change the card without changing its key or height.
+		const { sampleProgress, ...result } = prepareModelTraceResult(data as ModelTraceResultBlock);
+		return `mt:${textSignature(JSON.stringify(result))}:${
+			sampleProgress?.map((slot) => textSignature(JSON.stringify(slot))).join(":") ?? ""
+		}`;
+	}
 	// Collect height-affecting primitives that can change for the same spec.key.
 	let rev = "";
 	if ("status" in d && d.status != null) rev += `s:${d.status}`;
@@ -348,19 +357,12 @@ export function extractDataRevision(data: unknown): string | undefined {
 			)
 			.join(";")}`;
 	}
-	// Takeover badge. Height-neutral (it rides the fixed header row), and keyed for
-	// exactly the reason `timeoutMs` above is: the takeover patch writes this ONE
-	// field — `status` cannot move, because the whole point is that the call is
-	// STILL running while the user drives its child by hand. Without this the
-	// rebuild serves the pre-takeover payload and the header stays silent about why
-	// the session stopped.
-	if (d.isTakenOver === true) rev += "|tv:1";
 	// Queued-behind-upstream shimmer. Height-neutral (a class name / aria label),
 	// keyed because an earlier sibling finishing is the ONLY event that clears it
 	// while this call's own status stays `initializing`.
 	if (d.queuedBehindUpstream === true) rev += "|tq:1";
 	// `+N -N` line counts. Height-neutral (a nowrap span in the fixed header row),
-	// keyed for the same reason `timeoutMs` and `isTakenOver` are: it is PAINTED from
+	// keyed for the same reason `timeoutMs` is: it is PAINTED from
 	// the cached payload and can APPEAR while nothing else in the key moves. Two such
 	// moments exist — an on-demand payload fetch resolving a truncated Edit (which
 	// only moves `truncatedLeafCount`, and would be a hit-with-stale-figure if that
@@ -670,7 +672,7 @@ function traceRevision(d: Record<string, unknown>): string {
  *   that count (measure-subagent's `recentRowCount`), so a card that was measured
  *   with zero calls served a height with the whole block missing — the rows were
  *   then clipped away entirely because the renderer draws `recentCallsHeight`.
- * - `subagentConclusionPatch` writes `outputJson`, which the adapter turns into
+ * - A historical full-output load updates `outputJson`, which the adapter turns into
  *   `resultText` / `resultPreview`. On a card that is ALREADY `success` with no
  *   error the status does not move, so nothing else in the key changes while the
  *   result preview line (collapsed) or the capped result body (expanded) appears.
@@ -685,6 +687,7 @@ function traceRevision(d: Record<string, unknown>): string {
 function subagentRevision(d: Record<string, unknown>): string {
 	if (typeof d.agentType !== "string") return "";
 	let rev = `|ga:${d.agentType}`;
+	if (d.launchStatus) rev += `|launch:${d.launchStatus}`;
 	// Recent calls: the ROW COUNT is what drives the block height (capped at 3).
 	if (typeof d.recentCallCount === "number") rev += `|gn:${d.recentCallCount}`;
 	if (Array.isArray(d.recentCallNames)) {
@@ -726,16 +729,7 @@ function subagentRevision(d: Record<string, unknown>): string {
 	const inh = d.modelInheritance as { source?: string; model?: string } | undefined;
 	if (inh?.source) rev += `|gi:${inh.source}:${inh.model ?? ""}`;
 	if (typeof d.reasoningEffort === "string") rev += `|ge:${d.reasoningEffort}`;
-	// Live output count badge — same fixed badge row (height-neutral), but painted
-	// from the cached payload and advanced by the streaming channel alone, so it
-	// must re-key or the number freezes at whatever the first measure saw.
-	if (typeof d.liveOutputChars === "number") rev += `|gl:${d.liveOutputChars}`;
-	if (d.toolCallId) rev += `|gid:${d.toolCallId}:${d.executionAttempt}`;
 	if (d.isBackground === true) rev += "|gg:1";
-	// Takeover badge — same fixed badge row as `isBackground`, so height-neutral,
-	// but the takeover patch writes it ALONE (the card stays `running` throughout),
-	// which makes this the only key component that can move.
-	if (d.isTakenOver === true) rev += "|gw:1";
 	// The outline task the agent was sent with (P2 PR 9b): the task row is height-bearing by its
 	// presence, and its title, link and the late badge are painted from the cached payload. The
 	// conclusion patch can bring all three alone (the note arrives with the result).
@@ -760,7 +754,6 @@ function subagentRevision(d: Record<string, unknown>): string {
 	if (d.resultBody && typeof d.resultBody === "object")
 		rev += leafTextRevision(d.resultBody as Record<string, unknown>);
 	if (typeof d.resultPreview === "string") rev += `|gv:${textSignature(d.resultPreview)}`;
-	if (d.hasResolveOverride === true) rev += "|gx:1";
 	// File changes. HEIGHT-AFFECTING (unlike the tool card's `diffStats`): this is a
 	// row list, so the count decides the block's height, and the expand flag changes
 	// how many rows are drawn. The per-row content is keyed too because the rows are

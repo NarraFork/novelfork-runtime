@@ -38,6 +38,11 @@ import {
 } from "../lib/agent/execution/rpc-types";
 import { eventBus } from "../lib/event-bus";
 import { hotSafe } from "../lib/hot-safe";
+import {
+	isLocalExecutorEndpoint,
+	LOCAL_EXECUTOR_ENDPOINT_ID,
+	LOCAL_EXECUTOR_PREDECESSOR_ENDPOINT_ID,
+} from "../lib/local-executor/endpoint";
 import { logger } from "../lib/logger";
 import { settings } from "../lib/settings";
 import { createRemoteBackend } from "./device-remote-backend";
@@ -124,7 +129,7 @@ const sockets = hotSafe("narrafork:deviceSockets", () => new Set<DeviceWS>());
 
 const DEVICE_HANDSHAKE_TIMEOUT_MS = 10_000;
 /** Methods allowed to bypass the short-RPC quota and timeout (they end on kill/abort). */
-const LONG_LIVED_RPC_METHODS: ReadonlySet<string> = new Set(["pty.open"]);
+const LONG_LIVED_RPC_METHODS: ReadonlySet<string> = new Set(["pty.open", "session.attach"]);
 /**
  * Separate ceiling for long-lived calls: exempting them from the short-RPC quota
  * must not make them unbounded. Generous — each is one open remote terminal.
@@ -283,6 +288,25 @@ export class DeviceConnectionChangedError extends Error {
 	}
 }
 
+/** The device answered the call with an error: it was received and refused. */
+export class DeviceRpcError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "DeviceRpcError";
+	}
+}
+
+/**
+ * The call was sent but no answer came in time. The device may still carry it
+ * out: cancelling does not undo work it already started.
+ */
+export class DeviceRpcTimeoutError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "DeviceRpcTimeoutError";
+	}
+}
+
 export class DeviceCapabilityError extends Error {
 	constructor(deviceId: string, feature: string) {
 		super(`Remote device ${deviceId} connection lacks required feature ${feature}`);
@@ -331,14 +355,179 @@ function rpcDiagnostics(conn: DeviceConnection): DeviceRpcDiagnostics {
 	};
 }
 /**
+ * Sessions the previous local executor still holds (Windows, during an upgrade;
+ * see `server/lib/local-executor/supervisor.ts`). Kept across hot reloads, like
+ * the connections.
+ */
+const localPredecessorSessions = hotSafe("narrafork:localExecutorPredecessorSessions", () => ({
+	ids: new Set<string>(),
+}));
+
+/**
+ * A remote device's previous executor (`narrafork-executor supervise`, during an
+ * upgrade): its connection is kept under this id beside the device's own, and
+ * calls about a session it holds go to it. The sessions are learned from its
+ * `session.list` when it connects and from the device's answer "session held
+ * by the previous executor"; they are forgotten when it disconnects.
+ */
+export function remotePredecessorConnectionId(deviceId: string): string {
+	return `${deviceId}${REMOTE_PREDECESSOR_SUFFIX}`;
+}
+
+const REMOTE_PREDECESSOR_SUFFIX = "~draining";
+
+/** The device whose previous executor this connection id is, or null. */
+function remotePredecessorDevice(connectionId: string): string | null {
+	return connectionId.endsWith(REMOTE_PREDECESSOR_SUFFIX)
+		? connectionId.slice(0, -REMOTE_PREDECESSOR_SUFFIX.length)
+		: null;
+}
+
+/** What the device answers for a session its previous executor holds. */
+export const HELD_BY_PREDECESSOR_ERROR = "session held by the previous executor";
+
+const remotePredecessorRoutes = hotSafe(
+	"narrafork:remotePredecessorRoutes",
+	() => new Map<string, Set<string>>(),
+);
+
+/**
+ * Bounds on what a device can make the server remember. Past them calls still
+ * reach the previous executor, each after the device's "held" answer.
+ */
+export const MAX_REMOTE_PREDECESSOR_ROUTES = 4096;
+const MAX_ROUTED_SESSION_ID_LENGTH = 256;
+
+function routeToRemotePredecessor(deviceId: string, sessionIds: Iterable<string>): void {
+	let routes = remotePredecessorRoutes.get(deviceId);
+	if (!routes) {
+		routes = new Set();
+		remotePredecessorRoutes.set(deviceId, routes);
+	}
+	const before = routes.size;
+	for (const id of sessionIds) {
+		if (routes.size >= MAX_REMOTE_PREDECESSOR_ROUTES) break;
+		if (id.length > 0 && id.length <= MAX_ROUTED_SESSION_ID_LENGTH) routes.add(id);
+	}
+	if (routes.size !== before) eventBus.emit({ type: "device:session_routes", deviceId });
+}
+
+/**
+ * The connections that may serve the endpoint's sessions: its own, and that of
+ * its previous executor during an upgrade.
+ */
+export function servingConnectionIds(endpointId: string): string[] {
+	if (endpointId === LOCAL_EXECUTOR_ENDPOINT_ID)
+		return [endpointId, LOCAL_EXECUTOR_PREDECESSOR_ENDPOINT_ID];
+	if (isLocalExecutorEndpoint(endpointId)) return [endpointId];
+	return [endpointId, remotePredecessorConnectionId(endpointId)];
+}
+
+/** Ask a just-connected previous executor which sessions it holds. */
+async function learnRemotePredecessorSessions(
+	deviceId: string,
+	transport: DeviceTransport,
+): Promise<void> {
+	const connectionId = remotePredecessorConnectionId(deviceId);
+	try {
+		const result = (await sendRpcOn(connectionId, "session.list", {}, { timeoutMs: 30_000 })) as {
+			sessions?: Array<{ sessionId?: unknown }>;
+		};
+		if (connections.get(connectionId)?.transport !== transport) return;
+		const ids = (result?.sessions ?? [])
+			.map((session) => session?.sessionId)
+			.filter((id): id is string => typeof id === "string");
+		routeToRemotePredecessor(deviceId, ids);
+	} catch (error) {
+		// Learned call by call instead, from the device's answers.
+		logger.debug("Could not list the previous executor's sessions", {
+			deviceId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
+/** Route calls for these local sessions to the previous executor; empty: none. */
+export function setLocalExecutorPredecessorSessions(sessionIds: Iterable<string>): void {
+	localPredecessorSessions.ids = new Set(sessionIds);
+	eventBus.emit({ type: "device:session_routes", deviceId: LOCAL_EXECUTOR_ENDPOINT_ID });
+}
+
+/**
+ * The connection that serves a session of `endpointId`: the endpoint itself,
+ * or for a session the draining predecessor still holds, the predecessor.
+ * Whether the session is reachable is whether this one is online.
+ */
+export function sessionEndpointOf(endpointId: string, sessionId: string): string {
+	return routeCall(endpointId, { sessionId });
+}
+
+function routeCall(endpointId: string, params: Record<string, unknown>): string {
+	if (isLocalExecutorEndpoint(endpointId)) return routeLocalExecutorCall(endpointId, params);
+	const { sessionId } = params;
+	return typeof sessionId === "string" && remotePredecessorRoutes.get(endpointId)?.has(sessionId)
+		? remotePredecessorConnectionId(endpointId)
+		: endpointId;
+}
+
+/**
+ * Where a call to the local executor goes: a call about a session the previous
+ * executor holds goes to it, even while it is offline (the session is not in
+ * the current executor, which would report it unknown and so lost).
+ */
+function routeLocalExecutorCall(endpointId: string, params: Record<string, unknown>): string {
+	if (endpointId !== LOCAL_EXECUTOR_ENDPOINT_ID) return endpointId;
+	const { sessionId } = params;
+	return typeof sessionId === "string" && localPredecessorSessions.ids.has(sessionId)
+		? LOCAL_EXECUTOR_PREDECESSOR_ENDPOINT_ID
+		: endpointId;
+}
+
+/**
  * Send an RPC to a device and await its terminal result. Rejects on timeout,
  * disconnect, or an abort signal (which also sends a cancel frame).
+ *
+ * A call about a session the device's previous executor holds goes to that
+ * executor: directly once known, otherwise after the device answers that the
+ * previous executor holds it. While that executor is not connected the call
+ * fails as offline.
  */
 export function sendRpc(
-	deviceId: string,
+	endpointId: string,
 	method: RpcMethod,
 	params: Record<string, unknown>,
 	opts: SendRpcOptions = {},
+): Promise<unknown> {
+	const target = routeCall(endpointId, params);
+	if (target !== endpointId) {
+		// The generation a caller holds is the device connection's, not this one's.
+		return sendRpcOn(target, method, params, { ...opts, expectedConnectionGeneration: undefined });
+	}
+	const first = sendRpcOn(target, method, params, opts);
+	const { sessionId } = params;
+	if (isLocalExecutorEndpoint(endpointId) || typeof sessionId !== "string") return first;
+	return first.catch((error: unknown) => {
+		if (!(error instanceof DeviceRpcError) || error.message !== HELD_BY_PREDECESSOR_ERROR) {
+			throw error;
+		}
+		const predecessor = remotePredecessorConnectionId(endpointId);
+		// Not connected (yet, or any more): the device is asked again later, and
+		// answers "not found" once the previous executor no longer holds it.
+		if (!connections.has(predecessor)) throw new DeviceOfflineError(predecessor);
+		if (opts.signal?.aborted) throw new Error("RPC aborted");
+		routeToRemotePredecessor(endpointId, [sessionId]);
+		return sendRpcOn(predecessor, method, params, {
+			...opts,
+			expectedConnectionGeneration: undefined,
+		});
+	});
+}
+
+function sendRpcOn(
+	deviceId: string,
+	method: RpcMethod,
+	params: Record<string, unknown>,
+	opts: SendRpcOptions,
 ): Promise<unknown> {
 	const conn = connections.get(deviceId);
 	if (!conn) return Promise.reject(new DeviceOfflineError(deviceId));
@@ -443,7 +632,11 @@ export function sendRpc(
 			: setTimeout(() => {
 					cleanupPending(conn, id);
 					sendCancel(conn, id);
-					reject(new Error(`RPC ${method} to device ${deviceId} timed out after ${timeoutMs}ms`));
+					reject(
+						new DeviceRpcTimeoutError(
+							`RPC ${method} to device ${deviceId} timed out after ${timeoutMs}ms`,
+						),
+					);
 				}, timeoutMs);
 
 		const pending: PendingRpc = {
@@ -579,31 +772,24 @@ async function registerConnection(
 		return null;
 	}
 
-	// Replace any previous connection for this device with a new transport generation.
-	const generation = connectionGenerationState.next++;
-	const previous = connections.get(row.id);
-	if (previous && previous.transport !== transport) {
-		rejectConnectionPending(
-			previous,
-			new DeviceConnectionChangedError(row.id, ensureConnectionGeneration(previous), generation),
-		);
-		try {
-			previous.transport.close(1000, "replaced by new connection");
-		} catch {
-			// dead
-		}
+	// The previous executor during an upgrade: kept beside the device's
+	// connection, which belongs to its successor. Only reverse connections
+	// drain (`supervise` does not listen).
+	if (hello.draining === true && !authenticatedRow) {
+		const connectionId = remotePredecessorConnectionId(row.id);
+		publishConnection(connectionId, transport, hello);
+		sendHelloAck(transport, true, undefined, row.id);
+		logger.info("Previous executor connected", {
+			deviceId: row.id,
+			agentVersion: hello.agentVersion,
+		});
+		eventBus.emit({ type: "device:session_routes", deviceId: row.id });
+		void learnRemotePredecessorSessions(row.id, transport);
+		return connectionId;
 	}
 
-	connections.set(row.id, {
-		transport,
-		deviceId: row.id,
-		pending: new Map(),
-		longLivedCount: 0,
-		rpcSeq: 0,
-		connectedAt: Date.now(),
-		generation,
-		hello,
-	});
+	// Replace any previous connection for this device with a new transport generation.
+	publishConnection(row.id, transport, hello);
 
 	// Queue hello_ack before the first async yield after publishing the
 	// connection, so the executor never observes an RPC before its ack.
@@ -618,14 +804,75 @@ async function registerConnection(
 	return row.id;
 }
 
+/** Publish a connection under `id`, replacing (and failing the calls of) any previous one. */
+function publishConnection(id: string, transport: DeviceTransport, hello: DeviceHelloFrame): void {
+	const generation = connectionGenerationState.next++;
+	const previous = connections.get(id);
+	if (previous && previous.transport !== transport) {
+		rejectConnectionPending(
+			previous,
+			new DeviceConnectionChangedError(id, ensureConnectionGeneration(previous), generation),
+		);
+		try {
+			previous.transport.close(1000, "replaced by new connection");
+		} catch {
+			// dead
+		}
+	}
+	connections.set(id, {
+		transport,
+		deviceId: id,
+		pending: new Map(),
+		longLivedCount: 0,
+		rpcSeq: 0,
+		connectedAt: Date.now(),
+		generation,
+		hello,
+	});
+}
+
+/**
+ * Register the local executor after the nonce/HMAC exchange authenticated it with
+ * the supervisor's credential. It has no device row: nothing is written to the
+ * database, and only the status event announces it.
+ */
+function registerLocalConnection(
+	endpointId: string,
+	transport: DeviceTransport,
+	hello: DeviceHelloFrame,
+): boolean {
+	if (hello.protocolVersion !== DEVICE_PROTOCOL_VERSION) {
+		sendHelloAck(transport, false, `Unsupported protocol version ${hello.protocolVersion}`);
+		transport.close(1002, "protocol version mismatch");
+		return false;
+	}
+	publishConnection(endpointId, transport, hello);
+	sendHelloAck(transport, true, undefined, endpointId);
+	eventBus.emit({ type: "device:status", deviceId: endpointId, status: "online" });
+	logger.info("Local executor connected", { endpointId, agentVersion: hello.agentVersion });
+	return true;
+}
+
 /** Tear down a connection and reject its in-flight RPCs. */
 function teardownConnection(deviceId: string, transport: DeviceTransport): void {
 	const conn = connections.get(deviceId);
 	if (conn && conn.transport === transport) {
 		rejectConnectionPending(conn, new DeviceOfflineError(deviceId));
 		connections.delete(deviceId);
-		void markOffline(deviceId);
-		logger.info("Device disconnected", { deviceId });
+		const predecessorOf = remotePredecessorDevice(deviceId);
+		if (predecessorOf !== null) {
+			// Its sessions are asked of the device again: held still (it comes
+			// back), or not found (it is gone).
+			remotePredecessorRoutes.delete(predecessorOf);
+			eventBus.emit({ type: "device:session_routes", deviceId: predecessorOf });
+			logger.info("Previous executor disconnected", { deviceId: predecessorOf });
+		} else if (isLocalExecutorEndpoint(deviceId)) {
+			eventBus.emit({ type: "device:status", deviceId, status: "offline" });
+			logger.info("Local executor disconnected", { endpointId: deviceId });
+		} else {
+			void markOffline(deviceId);
+			logger.info("Device disconnected", { deviceId });
+		}
 	}
 }
 
@@ -803,7 +1050,7 @@ function handleRpcResult(conn: DeviceConnection, frame: RpcResultFrame): void {
 	if (frame.ok) {
 		pending.resolve(frame.result);
 	} else {
-		pending.reject(new Error(frame.error ?? "Remote RPC failed"));
+		pending.reject(new DeviceRpcError(frame.error ?? "Remote RPC failed"));
 	}
 }
 
@@ -870,8 +1117,9 @@ async function markOffline(deviceId: string): Promise<void> {
 
 /** Force-disconnect a device (on revoke or token rotation). */
 export function disconnectDevice(deviceId: string, reason: string): void {
-	const conn = connections.get(deviceId);
-	if (conn) {
+	for (const id of [deviceId, remotePredecessorConnectionId(deviceId)]) {
+		const conn = connections.get(id);
+		if (!conn) continue;
 		try {
 			conn.transport.close(1000, reason);
 		} catch {
@@ -885,7 +1133,8 @@ export function disconnectDevice(deviceId: string, reason: string): void {
 // ── Direct mode (server dials the executor) ─────────────────────────────────────
 
 interface DirectAuthState {
-	row: RemoteDeviceRow;
+	/** The device row; null for the local executor, which has none. */
+	row: RemoteDeviceRow | null;
 	deviceRef: string;
 	executorNonce: string;
 	serverNonce: string;
@@ -893,9 +1142,18 @@ interface DirectAuthState {
 	executorVerified: boolean;
 }
 
+/** What authenticates the local executor in place of a device row. */
+export interface LocalExecutorCredential {
+	deviceRef: string;
+	/** Hex SHA-256 of the token the executor was started with (the HMAC key). */
+	tokenHash: string;
+}
+
 interface DirectDialState {
 	deviceId: string;
 	url: string;
+	/** Set for the local executor: no row lookup, OAuth policy or DB status. */
+	local?: LocalExecutorCredential;
 	stopped: boolean;
 	ws: WebSocket | null;
 	reconnectTimer: ReturnType<typeof setTimeout> | null;
@@ -917,10 +1175,51 @@ const DIRECT_DIAL_MAX_BACKOFF_MS = 60_000;
 
 /** Begin (or restart) an outbound connection loop to a direct-mode device. */
 export function startDirectDial(deviceId: string, url: string): void {
+	if (isLocalExecutorEndpoint(deviceId)) throw new Error("Use startLocalExecutorDial");
+	beginDirectDial(deviceId, url);
+}
+
+/**
+ * Begin (or restart) the connection loop to the local executor's Unix socket
+ * (`ws+unix://<socket>:/ws/device`), or its loopback address on Windows. It
+ * reconnects with backoff like a direct device until {@link stopLocalExecutorDial}.
+ * `endpointId` is the local executor's, or (Windows, during an upgrade) the
+ * previous executor's.
+ */
+export function startLocalExecutorDial(
+	url: string,
+	credential: LocalExecutorCredential,
+	endpointId = LOCAL_EXECUTOR_ENDPOINT_ID,
+): void {
+	if (!isLocalExecutorEndpoint(endpointId)) throw new Error(`Not a local executor: ${endpointId}`);
+	beginDirectDial(endpointId, url, credential);
+}
+
+export function stopLocalExecutorDial(endpointId = LOCAL_EXECUTOR_ENDPOINT_ID): void {
+	if (!isLocalExecutorEndpoint(endpointId)) throw new Error(`Not a local executor: ${endpointId}`);
+	stopDirectDial(endpointId);
+}
+
+/** Connection-loop state of the local executor, for its supervisor. */
+export function getLocalExecutorDialState(endpointId = LOCAL_EXECUTOR_ENDPOINT_ID): {
+	dialing: boolean;
+	lastError: string | null;
+	lastEventAt: number;
+} {
+	const state = directDials.get(endpointId);
+	return {
+		dialing: !!state && !state.stopped,
+		lastError: state?.lastError ?? null,
+		lastEventAt: state?.lastEventAt ?? 0,
+	};
+}
+
+function beginDirectDial(deviceId: string, url: string, local?: LocalExecutorCredential): void {
 	stopDirectDial(deviceId);
 	const state: DirectDialState = {
 		deviceId,
 		url,
+		...(local ? { local } : {}),
 		stopped: false,
 		ws: null,
 		reconnectTimer: null,
@@ -1182,25 +1481,34 @@ function scheduleDirectReconnect(state: DirectDialState): void {
 async function dialDirect(state: DirectDialState): Promise<void> {
 	if (state.stopped) return;
 	state.reconnectTimer = null;
+	if (!state.local) {
+		if (!(await authorizeDirectDial(state))) return;
+	}
+	await openDirectSocket(state);
+}
+
+/** A direct device's row and OAuth policy still allow dialing it. */
+async function authorizeDirectDial(state: DirectDialState): Promise<boolean> {
 	try {
 		const row = await getDeviceRowForDial(state.deviceId);
-		if (state.stopped) return;
+		if (state.stopped) return false;
 		if (!row) {
 			haltUnauthorizedDirectDial(
 				state,
 				"Device is revoked or no longer configured for direct dial",
 			);
-			return;
+			return false;
 		}
 		const authorization = await resolveOAuthDeviceRuntimeAuthorization(row);
-		if (state.stopped) return;
+		if (state.stopped) return false;
 		if (!authorization.allowed) {
 			haltUnauthorizedDirectDial(
 				state,
 				authorization.reason ?? "OAuth device authorization is inactive",
 			);
-			return;
+			return false;
 		}
+		return true;
 	} catch (err) {
 		state.lastError = err instanceof Error ? err.message : String(err);
 		state.lastEventAt = Date.now();
@@ -1209,9 +1517,11 @@ async function dialDirect(state: DirectDialState): Promise<void> {
 			error: state.lastError,
 		});
 		scheduleDirectReconnect(state);
-		return;
+		return false;
 	}
+}
 
+async function openDirectSocket(state: DirectDialState): Promise<void> {
 	let ws: WebSocket;
 	try {
 		ws = new WebSocket(state.url);
@@ -1397,10 +1707,14 @@ async function handleDirectMessage(
 			transport.close(1008, "hello device mismatch");
 			return;
 		}
-		const deviceId = await registerConnection(transport, hello, auth.row, (reason) => {
-			haltUnauthorizedDirectDial(state, reason, false);
-		});
-		if (deviceId) {
+		const registered = auth.row
+			? await registerConnection(transport, hello, auth.row, (reason) => {
+					haltUnauthorizedDirectDial(state, reason, false);
+				})
+			: state.local
+				? registerLocalConnection(state.deviceId, transport, hello)
+				: null;
+		if (registered) {
 			if (state.handshakeTimer) clearTimeout(state.handshakeTimer);
 			state.handshakeTimer = null;
 			state.auth = null;
@@ -1432,15 +1746,26 @@ async function handleDirectAuthInit(
 
 	state.authenticating = true;
 	try {
-		const row = await getDeviceRowForDial(state.deviceId);
-		if (state.stopped || state.ws !== ws) return;
-		if (!row || (frame.deviceRef !== row.slug && frame.deviceRef !== row.id)) {
-			transport.close(1008, "device identity mismatch");
-			return;
+		let row: RemoteDeviceRow | null = null;
+		let tokenHash: string;
+		if (state.local) {
+			if (frame.deviceRef !== state.local.deviceRef) {
+				transport.close(1008, "device identity mismatch");
+				return;
+			}
+			tokenHash = state.local.tokenHash;
+		} else {
+			row = await getDeviceRowForDial(state.deviceId);
+			if (state.stopped || state.ws !== ws) return;
+			if (!row || (frame.deviceRef !== row.slug && frame.deviceRef !== row.id)) {
+				transport.close(1008, "device identity mismatch");
+				return;
+			}
+			tokenHash = row.tokenHash;
 		}
-		const key = deviceAuthKeyFromTokenHash(row.tokenHash);
+		const key = deviceAuthKeyFromTokenHash(tokenHash);
 		if (!key) {
-			logger.error("Direct device has invalid token hash", { deviceId: row.id });
+			logger.error("Direct device has invalid token hash", { deviceId: state.deviceId });
 			transport.close(1011, "invalid server credential");
 			return;
 		}
@@ -1545,7 +1870,8 @@ export async function reconcileDirectDials(): Promise<void> {
 	}
 	// Stop dials no longer wanted.
 	for (const deviceId of [...directDials.keys()]) {
-		if (!wanted.has(deviceId)) stopDirectDial(deviceId);
+		// The local executor's loop belongs to its supervisor, not to device rows.
+		if (!wanted.has(deviceId) && !isLocalExecutorEndpoint(deviceId)) stopDirectDial(deviceId);
 	}
 }
 
@@ -1562,6 +1888,8 @@ export function initDeviceConnectionService(): void {
 	initialized = true;
 
 	setRemoteBackendResolver((deviceId) => {
+		// The local executor serves sessions only; agent tools never route to it.
+		if (isLocalExecutorEndpoint(deviceId)) return null;
 		const conn = connections.get(deviceId);
 		if (!conn) return null;
 		// Feed the handshake platform + default cwd + capability declaration into the

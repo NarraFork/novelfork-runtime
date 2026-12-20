@@ -5,7 +5,6 @@
 		"manage": "你可以管理这份配置。",
 		"readOnly": "只读：管理这份配置需要项目管理权限。",
 		"accessUnavailable": "无法核实管理权限，编辑已禁用。",
-		"settingsTraits": "设置、权限规则与特质",
 		"workspaceContainers": "工作区与容器设置",
 		"devices": "设备",
 		"knowledge": "知识库",
@@ -14,7 +13,6 @@
 		"instanceSettings": "实例设置与特质",
 		"routinesSkills": "例程与技能",
 		"unavailable": "配置暂不可用：可能无权访问、已不存在，或加载失败。",
-		"retirement": "画布入口已退场。原有配置、会话和资源保留在此，未迁移或删除任何数据。",
 		"sessions": "会话",
 		"sessionsUnavailable": "会话加载失败。",
 		"openSession": "打开会话",
@@ -25,7 +23,6 @@
 	"newSession": "新建会话",
 	"openOutline": "大纲",
 	"outlineNotCreated": "这个项目还没有大纲。能编辑项目的人打开它时会创建。",
-	"advancedSettings": "项目高级设置",
 	"projectDescription": "说明",
 	"defaultDirectoryHint": "仅作为新会话的默认目录，不会修改已有会话的工作目录。",
 	"newProject": "新建项目",
@@ -64,9 +61,6 @@
 	"deleteProject": "删除项目",
 	"deleteProjectTypeName": "输入项目名称以确认：",
 	"projectDeleted": "项目已删除",
-	"commandsButton": "命令",
-	"commandsTitle": "项目命令",
-	"commandsDesc": "定义此项目所有叙述者可用的斜杠命令。同名时项目命令优先于用户命令。",
 	"commandRunBashFirst": "先执行 Bash",
 	"commandRunBashFirstDesc": "开启后，使用此命令时会先按 /bash 流程执行下方指令，再把提示词发送给 AI。Bash 结果会进入同一轮 AI 上下文。",
 	"commandRunBashFirstBadge": "先 Bash",
@@ -85,21 +79,12 @@
 	"commandEmpty": "暂无项目命令，添加一个以开始使用。",
 	"commandDuplicateName": "已存在同名命令",
 	"commandInvalidName": "命令名称只能包含字母、数字、连字符和下划线",
-	"skillsButton": "技能",
-	"routinesButton": "套路",
-	"routinesTitle": "内置套路",
-	"routinesDesc": "为此项目启用或禁用内置命令和技能。可逐个覆盖全局设置。",
 	"routinesUnsupportedTitle": "项目级例程不可用",
 	"routinesUnsupportedDesc": "当前后端运行时不支持项目级例程覆盖。",
-	"routineFollowGlobal": "全局",
-	"skillsTitle": "项目技能",
-	"skillsDesc": "技能是为叙述者提供特定领域知识的可复用指令集。你可以在这里创建和编辑项目技能，默认写入 .narrafork/skills/<name>/SKILL.md。",
 	"skillsEmpty": "未找到技能。创建一个项目技能以开始使用。",
 	"skillsFiles": "个文件",
 	"skillsLocation": "位置",
 	"skillsCompanionFiles": "附属文件",
-	"settingsButton": "设置",
-	"settingsTitle": "项目设置",
 	"projectWhitelistDirs": "白名单目录",
 	"projectWhitelistDirsDesc": "对本项目叙述者自动放行的目录。",
 	"projectBlacklistDirs": "黑名单目录",
@@ -143,67 +128,63 @@
 	},
 	"teams": {
 		"title": "团队",
-		"newTeam": "新建团队",
-		"noTeams": "还没有团队。",
 		"loadFailed": "无法加载团队。",
 		"loadMore": "加载更多",
-		"open": "打开",
 		"onlooker": "只读",
-		"archived": "已归档",
 		"pageTitle": "团队",
-		"notFound": "这个团队不存在，或你无权查看。",
 		"create": {
 			"title": "新建团队",
 			"name": "团队名称",
 			"namePlaceholder": "例如：发布小组",
 			"nameDescription": "即协调者会话的名称；改会话名就是改团队名。",
 			"nameRequired": "团队需要一个名称",
+			"nameInvalid": "团队名称最多 {{max}} 个字符",
 			"baseBranch": "基线分支",
-			"baseBranchDescription": "工作最终合回的分支。留空使用项目的默认分支。",
+			"baseBranchDescription": "工作最终合回的分支。新团队默认用项目的默认分支（没有就用 main）；由会话升级的团队默认用该会话所在的分支。",
+			"baseBranchInvalid": "不是有效的分支名：只能用字母、数字和 . _ - /（不能有空格，不能以 - 或 / 开头，不能含 ..）",
+			"baseBranchLocal": "本地分支",
+			"baseBranchRemote": "远程分支",
+			"baseBranchCurrent": "当前",
+			"baseBranchUnlisted": "无法列出分支，请直接输入分支名。",
 			"brief": "简报",
 			"briefDescription": "协调者和它派出的每个代理共同遵守的规则（最多 4 KB）。",
+			"briefTooLong": "简报最多 4 KB",
 			"submit": "创建团队",
 			"cancel": "取消",
 			"failed": "无法创建团队"
 		},
-		"tabs": {
-			"conversation": "对话",
-			"board": "看板",
-			"activity": "动态"
+		"upgrade": {
+			"menu": "升级为团队",
+			"title": "把这个会话升级为团队",
+			"intro": "这个会话会成为团队的协调者。对话、工作目录和分享设置都保留；从下一条消息起，它把工作派给代理去做，并在团队页上跟踪。",
+			"submit": "升级为团队",
+			"failed": "无法升级这个会话",
+			"errors": {
+				"TEAM_ALREADY": "这个会话已经是团队协调者。",
+				"TEAM_SESSION_ARCHIVED": "请先取消归档这个会话。",
+				"NARRATOR_EXECUTION_BUSY": "会话正在运行或等待中，等它空闲后再试。",
+				"TEAM_WORKSPACE_UNAVAILABLE": "会话的工作目录不是这个项目在本机上的 Git 检出。",
+				"TEAM_SESSION_OTHER_PROJECT": "这个会话属于另一个项目。",
+				"TEAM_SESSION_KIND_UNSUPPORTED": "这类会话不能成为团队协调者。",
+				"TEAM_NAME_INVALID": "请给团队起一个不超过 120 个字符的名称。",
+				"PROJECT_ARCHIVED": "项目已归档。",
+				"TEAM_PROJECT_NOT_GIT": "项目目录不是本地 Git 工作树。",
+				"TEAM_BASE_BRANCH_UNRESOLVED": "基线分支在项目仓库中找不到对应的提交，请填写已有的分支。",
+				"TEAM_PROJECT_CHANGED": "项目目录或默认分支刚刚被修改，请重试。"
+			}
 		},
-		"columns": {
-			"queued": "排队",
-			"in_progress": "进行中",
-			"review": "待评审",
-			"done": "完成",
-			"cancelled": "取消"
-		},
-		"states": {
-			"queued": "排队",
-			"in_progress": "进行中",
-			"in_review": "评审中",
-			"ready": "可合",
-			"merged": "已合回",
-			"cancelled": "已取消"
-		},
-		"board": {
-			"empty": "暂无",
-			"loadFailed": "无法加载这一列。",
-			"noWorker": "还没有工人",
-			"noBranch": "还没有分支",
-			"worker": "工人",
-			"reviewRounds_one": "{{count}} 轮评审",
-			"reviewRounds_other": "{{count}} 轮评审",
-			"verdict": {
-				"clear": "最近评审：通过",
-				"blocker": "最近评审：有阻塞"
-			},
-			"marks": {
-				"exclusive": "独占：{{key}}",
-				"cleanable": "worktree 可清理"
-			},
-			"expand": "展开{{column}}",
-			"collapse": "收起{{column}}"
+		"disband": {
+			"menu": "解散团队",
+			"title": "解散这个团队？",
+			"confirm": "团队的工作项和动态记录会被删除。协调者的会话和对话会保留，作为普通会话继续；分支不受影响。",
+			"confirmButton": "解散团队",
+			"failed": "无法解散团队",
+			"done": "团队已解散，会话已保留",
+			"errors": {
+				"TEAM_HAS_LIVE_WORK": "团队还有未完成或仍占用 worktree 的工作项。请先完成、取消或清理它们。",
+				"NARRATOR_EXECUTION_BUSY": "协调者正在运行或等待中，等它空闲后再试。",
+				"TEAM_ARCHIVED": "请先取消归档这个团队。"
+			}
 		},
 		"activity": {
 			"empty": "还没有动态。",
@@ -225,12 +206,12 @@
 			"work_started": "开始工作",
 			"work_start_failed": "工作未能开始",
 			"work_review": "记录评审",
-			"work_ready": "标记为可合",
+			"work_ready": "标记为可合并",
 			"work_sync": "同步基线",
 			"work_cancelled": "取消工作",
 			"work_cleanup": "清理 worktree",
 			"overrun": "协调者超出建议值",
-			"other": "{{kind}}",
+			"other": "其他团队动态",
 			"approval_allowed": "批准",
 			"approval_denied": "拒绝",
 			"question_answered": "回答了提问",
@@ -238,7 +219,27 @@
 			"question_ignored": "静默关闭了提问",
 			"question_supplemented": "补充了回答",
 			"question_deferred": "选择稍后回答提问",
-			"question_answered_by_ai": "让 AI 回答了提问"
+			"question_answered_by_ai": "让 AI 回答了提问",
+			"work_merged": "已合并",
+			"work_overlap": "改动与其他工作项重叠",
+			"work_exclusive_taken": "占用独占路径",
+			"work_exclusive_refused": "独占路径被拒",
+			"work_exclusive_released": "释放独占路径",
+			"lock_assigned": "指定独占路径持有者",
+			"lock_released": "释放独占路径",
+			"lock_violation": "改动了被锁的路径",
+			"work_returned": "退回给工作者",
+			"work_dependencies_changed": "修改依赖",
+			"work_base_changed": "修改基线",
+			"work_unblocked": "不再等待依赖",
+			"work_merge_requested": "请求合并",
+			"work_merge_failed": "合并未完成",
+			"work_merge_prepared": "合并已准备",
+			"work_pr_pushed": "分支已推送到 GitHub",
+			"work_pr_opened": "发起了 PR",
+			"work_pr_checks": "PR 状态有变化",
+			"work_pr_closed": "PR 已关闭",
+			"work_pr_queued": "PR 已加入合并队列"
 		},
 		"eventNote": {
 			"text": "{{text}}",
@@ -256,19 +257,44 @@
 			"decisionCoordinator": "{{tool}} · 协调者",
 			"decisionPlan": "计划 · {{agent}}",
 			"decisionPlanCoordinator": "计划 · 协调者",
-			"decisionPlanAgent": "计划 · 某个代理"
+			"decisionPlanAgent": "计划 · 某个代理",
+			"dependencies_one": "依赖 {{count}} 项",
+			"dependencies_other": "依赖 {{count}} 项",
+			"dependenciesCleared": "不再依赖其他工作项",
+			"baseChanged": "基线改为 {{to}}（原为 {{from}}）",
+			"unblocked": "依赖都已合并或取消",
+			"mergeRequested": "合并到基线",
+			"mergeFastForward": "快进准备好的合并",
+			"mergeConflict_one": "{{count}} 个文件冲突",
+			"mergeConflict_other": "{{count}} 个文件冲突",
+			"mergeConflictMore": "{{count}} 个以上文件冲突",
+			"mergePrepared": "基线检出在 {{path}}",
+			"mergedLocal": "在团队页合并",
+			"mergedFastForward": "在基线检出的目录中快进",
+			"mergedAncestry": "分支已在基线中",
+			"mergedAgent": "由协调者合并",
+			"prRequested": "推送分支并发起 PR",
+			"prMergeRequested": "合并 PR（{{method}}）",
+			"prNumber": "PR #{{pr}}",
+			"prChecksFailing_one": "{{count}} 项检查失败",
+			"prChecksFailing_other": "{{count}} 项检查失败",
+			"prChecksPassing": "检查通过",
+			"prChangesRequested": "评审要求修改",
+			"prApproved": "已在 GitHub 上批准",
+			"mergedPullRequest": "通过 PR #{{pr}} 合并",
+			"lockAssigned": "{{path}}",
+			"lockReleased_released": "{{path}} · 协调者释放",
+			"lockReleased_forced": "{{path}} · 由人释放",
+			"lockReleased_holder_archived": "{{path}} · 持有者已归档",
+			"lockReleased_work_finished": "{{path}} · 持有者的工作项已结束",
+			"lockReleased_team_archived": "{{path}} · 团队已归档",
+			"lockViolation": "{{path}}：{{paths}}"
 		},
 		"top": {
-			"approvals_one": "{{shown}} 个待批",
-			"approvals_other": "{{shown}} 个待批",
-			"running_one": "{{shown}} 个运行中",
-			"running_other": "{{shown}} 个运行中",
-			"noneRunning": "没有运行中的会话",
 			"pauseAll": "全部暂停",
 			"pauseConfirmTitle": "暂停整个团队？",
 			"pauseConfirm": "这会停止团队里每个运行中会话的当前一轮：协调者和它的代理。历史保留，发消息即可继续。",
 			"pauseConfirmButton": "全部暂停",
-			"membersOnly": "只有团队成员能审批",
 			"paused_one": "已停止 {{count}} 个会话",
 			"paused_other": "已停止 {{count}} 个会话",
 			"pausePartial": "已停止 {{stopped}} 个；{{failed}} 个未能停止",
@@ -276,55 +302,8 @@
 			"pauseMore": "已停止 {{stopped}} 个；运行中的会话超过一次能读取的数量，请再暂停一次",
 			"pauseError": "无法读取运行中的会话，没有停止任何会话",
 			"pausedSomeIdle": "已停止 {{stopped}} 个；{{idle}} 个本来已经停了",
-			"members": "团队成员"
+			"archivedHint": "团队已归档：工作项不能再改动，它启动的工作者可能仍在运行。恢复协调者会话即可继续。"
 		},
-		"approvals": {
-			"title": "待批",
-			"empty": "没有等待审批的操作。",
-			"loadFailed": "无法加载待批列表。",
-			"more": "还有更多在等待；这里显示最早的 {{count}} 个。",
-			"approve": "批准",
-			"deny": "拒绝",
-			"coordinator": "协调者",
-			"worker": "工人",
-			"helper": "帮手",
-			"decided": "已提交决定",
-			"failed": "无法提交决定",
-			"openSession": "打开会话",
-			"answerInSession": "需在会话里回答",
-			"kinds": {
-				"question": "提问",
-				"plan": "待批准的计划",
-				"rule": "权限规则申请"
-			},
-			"unscanned": "很多调用正在等它们自己的检查，有些会话可能还有待批的，打开会话查看。",
-			"recentTitle": "最近的决定",
-			"recent": {
-				"allowed": "{{who}} 批准了 {{what}}",
-				"denied": "{{who}} 拒绝了 {{what}}",
-				"answered": "{{who}} 回答了提问",
-				"allowedLabel": "已批准",
-				"deniedLabel": "已拒绝",
-				"answeredLabel": "已回答",
-				"dismissed": "{{who}} 驳回了提问",
-				"ignored": "{{who}} 关闭了提问（没有告诉代理）",
-				"supplemented": "{{who}} 补充了回答",
-				"dismissedLabel": "已驳回",
-				"ignoredLabel": "已静默关闭",
-				"supplementedLabel": "已补充",
-				"deferred": "{{who}} 选择稍后回答提问",
-				"deferredLabel": "稍后回答",
-				"answeredByAi": "{{who}} 让 AI 回答了提问",
-				"answeredByAiLabel": "AI 已回答",
-				"allowedPlan": "{{who}} 批准了一份计划",
-				"deniedPlan": "{{who}} 退回了一份计划"
-			}
-		},
-		"agents": {
-			"title": "运行中的会话"
-		},
-		"back": "返回项目",
-		"unavailable": "这个部署不支持团队。",
 		"members": {
 			"title": "团队成员",
 			"explain": "成员对协调者有写权限：可以和它对话、审批调用、回答它的提问。旁观者只能看。",
@@ -351,6 +330,391 @@
 			"manageHeading": "谁可以加入",
 			"manageExplain": "给某人写权限，他就成为成员；给读权限，他可以旁观。收回权限立即生效。",
 			"onlyOwnerManages": "只有协调者的所有者或管理员可以调整团队里的人。"
+		},
+		"page": {
+			"status": {
+				"archived": "已归档",
+				"paused": "已暂停",
+				"idle": "空闲",
+				"inProgress": "{{count}} 项进行中",
+				"waitingYou": "{{count}} 项等你",
+				"waitingMembers": "{{count}} 项等成员处理",
+				"noWork": "还没有工作项",
+				"done": "{{count}} 项已完成",
+				"waitingYouMore": "{{count}}+ 项等你"
+			},
+			"header": {
+				"pauseAll": "全部暂停",
+				"settings": "团队设置",
+				"members": "成员",
+				"moreMembers": "+{{count}}"
+			},
+			"attention": {
+				"title": "等你处理",
+				"swipe": "左右滑动",
+				"position": "{{index}} / {{total}}",
+				"more": "还有 {{count}} 条",
+				"less": "收起",
+				"coordinator": "协调者",
+				"asksQuestion": "的工作者在问",
+				"coordinatorAsksQuestion": "在问",
+				"asksPlan": "的工作者提交了计划",
+				"coordinatorAsksPlan": "提交了计划",
+				"asksRule": "的工作者请求一条权限规则",
+				"coordinatorAsksRule": "请求一条权限规则",
+				"mergeable": "可以合并",
+				"deny": "拒绝",
+				"approve": "批准",
+				"writeOwn": "自己写…",
+				"answerPlaceholder": "你的回答",
+				"send": "发送",
+				"cancel": "取消",
+				"answer": "回答",
+				"viewPlan": "看计划",
+				"openSession": "在会话里处理",
+				"viewChanges": "查看改动",
+				"revise": "要求修改",
+				"merge": "合并",
+				"mergeDisabled": "标为可合并后，可以在卡片或抽屉里合并。",
+				"files": "{{count}} 个文件",
+				"reviewPassed": "评审通过 · 第 {{round}} 轮",
+				"notReviewed": "未评审",
+				"decided": "已提交",
+				"failed": "没有发出去。再试一次，或到会话里处理。",
+				"questionTitle": "回答提问",
+				"planTitle": "计划",
+				"tooLarge": "内容太大，这里放不下：到会话里处理。",
+				"gone": "已经有人处理，或已撤回。",
+				"moreInSession": "还有更多待处理没有列在这里，打开协调者会话查看。",
+				"unscanned": "可能还有待处理没有读到，打开协调者会话查看。",
+				"openFull": "打开会话",
+				"openAsker": "打开这个会话",
+				"toolVerbs": {
+					"editFile": "请求编辑文件",
+					"runCommand": "请求运行命令",
+					"readFile": "请求读取文件",
+					"fetchWeb": "请求访问网页",
+					"useTool": "请求使用 {{tool}}"
+				},
+				"workerAsksAction": "的工作者{{action}}"
+			},
+			"work": {
+				"groups": {
+					"needsYou": "需要你",
+					"needsMembers": "等成员处理",
+					"inProgress": "进行中",
+					"review": "评审 · 就绪",
+					"done": "已完成",
+					"cancelled": "已取消"
+				},
+				"loadFailed": "读不到工作项。"
+			},
+			"row": {
+				"waitingAnswer": "等回答",
+				"waitingPlan": "等批准计划",
+				"waitingRule": "等权限规则",
+				"mergeable": "可以合并 · 评审通过（第 {{round}} 轮）",
+				"mergeableUnreviewed": "可以合并 · 未评审",
+				"mergeableBlocker": "可以合并 · 第 {{round}} 轮评审要求修改",
+				"reviewClear": "评审通过（第 {{round}} 轮）· 等协调者标为就绪",
+				"reviewing": "评审第 {{round}} 轮",
+				"queued": "排队",
+				"merged": "已合并到 {{base}}",
+				"cancelled": "已取消",
+				"activity": "{{tool}}",
+				"fixing": "按第 {{round}} 轮评审修改",
+				"noWorker": "还没有工作者",
+				"working": "工作中",
+				"workerIdle": "工作者空闲",
+				"tools": {
+					"Bash": "运行",
+					"Edit": "编辑",
+					"MultiEdit": "编辑",
+					"Write": "写入",
+					"Read": "读",
+					"Grep": "搜索",
+					"Glob": "搜索",
+					"WebFetch": "抓取",
+					"Agent": "派出",
+					"AskUserQuestion": "提问",
+					"ExitPlanMode": "提交计划"
+				},
+				"waitingPerson": "等人处理",
+				"waitingTools": {
+					"editFile": "等批准编辑文件",
+					"runCommand": "等批准运行命令",
+					"readFile": "等批准读取文件",
+					"fetchWeb": "等批准访问网页",
+					"useTool": "等批准使用 {{tool}}"
+				},
+				"queuedWaitingOne": "排队 · 等「{{first}}」合并",
+				"queuedWaitingTwo": "排队 · 等「{{first}}」「{{second}}」合并",
+				"queuedWaitingMany": "排队 · 等 {{count}} 项合并"
+			},
+			"empty": {
+				"title": "工作项会出现在这里",
+				"body": "协调者会把任务拆成工作项，每项一个分支，由一个工作者完成。需要你批准、回答或验收时，会出现在页面顶部的「等你处理」。",
+				"placeholderTitle": "工作项标题",
+				"placeholderDoing": "工作者正在做的一步 · 改了多少行",
+				"placeholderReady": "评审结论 · 可以合并"
+			},
+			"wrapUp": {
+				"title": "没有进行中的工作项",
+				"bodyMerged": "{{count}} 个分支都已合并到 {{base}}。还要继续，就在左边告诉协调者；这个团队用完了，可以归档（保留全部记录，变为只读）或解散。",
+				"body": "工作项都已结束。还要继续，就在左边告诉协调者；这个团队用完了，可以归档（保留全部记录，变为只读）或解散。",
+				"archive": "归档团队",
+				"disband": "解散…",
+				"archived": "团队已归档",
+				"archiveFailed": "归档失败。",
+				"held": "还有 {{count}} 个已结束的工作项保留着 worktree，团队暂时不能解散：让协调者清理它们（每次清理都要你批准），或者先归档团队。"
+			},
+			"start": {
+				"title": "告诉协调者这个团队要完成什么",
+				"body": "说清目标和约束就行。协调者会拆成工作项，每项一个分支，交给工作者去做。",
+				"examples": {
+					"upgrade": "把一个依赖升级到新的大版本，去掉旧的兼容代码；每一步单独分支，合并前过评审。",
+					"issues": "过一遍标了 bug 的 issue，能修的修掉，修不了的在 issue 里写清原因。",
+					"tests": "给 server/ 下没有测试的模块补单元测试，覆盖率提到 80%。"
+				}
+			},
+			"drawer": {
+				"close": "关闭",
+				"loadFailed": "读不到这一项。",
+				"waitingAcceptance": "等你验收",
+				"verdict": {
+					"clear": "评审通过",
+					"blocker": "需修改",
+					"none": "未评审"
+				},
+				"branch": "分支",
+				"worker": "工作者",
+				"changes": "改动",
+				"ahead": "领先 {{count}} 个提交",
+				"workerSession": "工作者会话",
+				"noWorker": "还没有工作者",
+				"noBranch": "还没有分支",
+				"filesTitle": "改动的文件",
+				"filesMore": "改动的文件比这里列出的多",
+				"noFiles": "还没有改动",
+				"diffTruncated": "超过 64 KB，后面没有显示",
+				"diffFailed": "读不到这个文件的改动。",
+				"diffUnavailable": "现在读不到改动",
+				"reviewsTitle": "评审记录",
+				"noReviews": "还没有评审",
+				"round": "第 {{round}} 轮 · {{who}}",
+				"reviewer": "评审者",
+				"findings": "{{count}} 个问题",
+				"findingsMore": "展开",
+				"findingsLess": "收起",
+				"findingsClipped": "评审意见合计太长，这一轮没有全部显示",
+				"verdictClear": "通过",
+				"verdictBlocker": "需修改",
+				"verdictReturned": "退回",
+				"timelineTitle": "这一项的时间线",
+				"eventsMore": "更早的记录没有列出",
+				"barNote": "「要求修改」和「合并」都会以你的名义给协调者发一条消息：它把修改要求转给工作者，或把这一项合并到 {{base}} 并记录。",
+				"revise": "要求修改",
+				"reviseTitle": "要求修改",
+				"revisePlaceholder": "需要改什么",
+				"reviseHint": "会作为你的消息发给协调者，由它转给工作者；工作项状态不变。",
+				"merge": "合并到 {{base}}",
+				"cancel": "取消",
+				"confirmRevise": "发送",
+				"dependenciesTitle": "依赖",
+				"dependentsTitle": "被依赖",
+				"dependentsMore": "依赖它的工作项比这里列出的多",
+				"dependencyNote": "等这些工作项合并。只是提醒：这一项可以提前开始，某次合并后它不再等任何依赖时，协调者会收到通知。",
+				"dependencyNoteStarted": "这些工作项合并时，协调者会收到提醒，需要它们的改动时可以让这一项的工作者把基线合进来。",
+				"dependencyState": {
+					"queued": "排队",
+					"in_progress": "进行中",
+					"in_review": "评审中",
+					"ready": "可以合并",
+					"merged": "已合并",
+					"cancelled": "已取消"
+				}
+			},
+			"settings": {
+				"title": "团队设置",
+				"save": "保存",
+				"saved": "团队设置已保存",
+				"failed": "保存失败。",
+				"errors": {
+					"TEAM_BASE_BRANCH_UNRESOLVED": "「{{branch}}」在项目仓库里找不到对应的提交，请检查分支名。",
+					"TEAM_PROJECT_NOT_GIT": "项目目录不是 git 仓库，无法检查基线分支。",
+					"TEAM_PROJECT_CHANGED": "项目仓库刚刚有变化，请再试一次。",
+					"TEAM_ARCHIVED": "团队已归档，先恢复再改设置。"
+				}
+			},
+			"marks": {
+				"worktree": "已结束但还保留着 worktree，可让协调者清理"
+			},
+			"running": {
+				"title": "运行中的会话",
+				"none": "没有运行中的会话"
+			},
+			"readOnlyStart": "还没有人给协调者布置任务。",
+			"coordinator": "协调者",
+			"askMerge": {
+				"button": "合并",
+				"hint": "请协调者把它合并到 {{base}}",
+				"message": "请把「{{title}}」（{{itemId}}，分支 {{branch}}）合并到 {{base}}。",
+				"messageNoBranch": "请把「{{title}}」（{{itemId}}）合并到 {{base}}。",
+				"sent": "合并请求已发给协调者",
+				"failed": "合并请求没有发出。"
+			},
+			"askRevise": {
+				"message": "请修改「{{title}}」（{{itemId}}，{{branch}}）：{{reason}}",
+				"messageNoBranch": "请修改「{{title}}」（{{itemId}}）：{{reason}}",
+				"sent": "修改要求已发给协调者",
+				"failed": "修改要求没有发出。"
+			}
+		},
+		"conversation": {
+			"chipCount": "×{{count}}",
+			"chipFailed_one": "{{count}} 次失败",
+			"chipFailed_other": "{{count}} 次失败",
+			"event": {
+				"reviewClear": "「{{title}}」评审通过",
+				"reviewBlocker": "「{{title}}」评审要求修改",
+				"returned": "「{{title}}」被退回",
+				"merged": "「{{title}}」已合并",
+				"mergedPr": "「{{title}}」已通过 PR #{{pr}} 合并",
+				"prOpened": "「{{title}}」已发起 PR #{{pr}}",
+				"mergeFailed": "「{{title}}」合并失败",
+				"untitled": "一个工作项",
+				"prReopened": "「{{title}}」的 PR #{{pr}} 已重新打开"
+			},
+			"eventLine": "{{time}} · {{text}}",
+			"chipCancelled_one": "{{count}} 次取消",
+			"chipCancelled_other": "{{count}} 次取消"
+		}
+	},
+	"page": {
+		"members_one": "{{count}} 位成员",
+		"members_other": "{{count}} 位成员",
+		"membersMore": "{{count}}+ 位成员",
+		"membersHint": "成员与可见性",
+		"newTeam": "新团队",
+		"more": "更多",
+		"showSessions": "团队与会话",
+		"waitingBadge": "{{count}} 等你",
+		"attention": {
+			"ownersSession": "{{name}}的会话",
+			"more": "还有更多待处理没有列在这里，打开对应的会话或团队查看。",
+			"unscanned": "可能还有待处理没有读到，打开对应的会话或团队查看。"
+		},
+		"teams": {
+			"empty": "还没有团队。团队由协调者把目标拆成工作项，并行推进。",
+			"newHint": "交给协调者拆分并行做",
+			"numbers": {
+				"inProgress": "进行中",
+				"ready": "就绪",
+				"done": "完成"
+			}
+		},
+		"sessions": {
+			"views": {
+				"active": "进行中",
+				"all": "全部",
+				"mine": "我的"
+			},
+			"recent": "最近 7 天",
+			"empty": {
+				"active": "没有运行中的会话，最近 7 天也没有更新。",
+				"all": "这个项目还没有会话。",
+				"mine": "你在这个项目里还没有会话。"
+			},
+			"showAll": "显示全部 {{count}} 个"
+		},
+		"newSession": "新会话",
+		"waitingBadgeMore": "{{count}}+ 等你"
+	},
+	"list": {
+		"subtitle": "有事等你处理的排在前面，其余按最近活动。会话按工作目录自动归入项目。",
+		"runningSessions": "{{count}}{{more}} 个进行中会话",
+		"noRunningSessions": "没有进行中的会话",
+		"teams": "{{count}}{{more}} 个团队",
+		"archived": "已归档",
+		"activity": {
+			"justNow": "刚刚有活动",
+			"minutes": "{{count}} 分钟前",
+			"hours": "{{count}} 小时前",
+			"yesterday": "昨天",
+			"days": "{{count}} 天前",
+			"never": "还没有活动"
+		}
+	},
+	"settingsPage": {
+		"title": "项目设置",
+		"open": "打开项目设置",
+		"back": "返回项目",
+		"autosave": "更改会自动保存",
+		"loading": "加载中…",
+		"saving": "保存中…",
+		"saveFailed": "保存失败：{{message}}",
+		"rulesCount": "{{count}} 条规则",
+		"openDevices": "设备设置",
+		"openKnowledge": "打开知识库",
+		"knowledgeNote": "知识库按分级和标签决定谁能读什么，在各项目间共享。",
+		"groups": {
+			"members": {
+				"title": "成员与可见性",
+				"description": "谁能看到这个项目，谁能在里面开会话、批准操作。"
+			},
+			"skills": {
+				"title": "技能",
+				"description": "本项目会话可用的技能，会话按需调用。"
+			},
+			"routines": {
+				"title": "例程",
+				"description": "「新会话默认加载」的例程在每个新会话里都可用；「会话内手动加载」需要在会话里输入 /load。"
+			},
+			"commands": {
+				"title": "命令",
+				"description": "会话里输入 / 可以调用的快捷命令，以及会话能或不能运行哪些命令。"
+			},
+			"workspace": {
+				"title": "工作区与容器",
+				"description": "项目目录，以及会话能或不能动哪些目录。"
+			},
+			"devices": {
+				"title": "设备",
+				"description": "会话可以在哪些机器上运行工具。"
+			},
+			"knowledge": {
+				"title": "知识库",
+				"description": "团队积累的知识，供会话查阅。"
+			}
+		},
+		"routines": {
+			"modes": {
+				"resident": "新会话默认加载",
+				"manual": "会话内手动加载",
+				"auto": "自动"
+			},
+			"followGlobal": "跟随全局：{{mode}}"
+		},
+		"unsaved": "未保存：{{message}}",
+		"pathSave": "保存目录",
+		"pathCancel": "取消",
+		"pathConfirmTitle": "更改项目目录？",
+		"pathConfirm": "项目目录将从 {{from}} 改为 {{to}}。会话会按工作目录重新归属：新目录下的会话归入本项目，原目录下、不在新目录里的会话离开本项目。",
+		"pathConfirmButton": "更改并重新归属",
+		"teamDefaults": {
+			"title": "团队默认设置",
+			"baseBranch": "基线分支",
+			"baseBranchHint": "新团队把工作合并到这个分支。每个团队可以自己改。"
+		},
+		"exclusivePaths": {
+			"title": "独占路径",
+			"hint": "每行一个相对仓库根的路径 glob，最多 {{max}} 条：drizzle/**（或 drizzle/）是 drizzle 下的一切，不带通配符的名字（drizzle、server/db/schema.ts）是这个文件或目录及其下的一切。每条是一把锁：只有持有它的代理及其派出的辅助子代理（不含团队的其他 worker）能改其下的文件，没有持有者时任何代理都不能改。协调者持有时，它的 worker 也不能改。持有者由团队协调者指定；人自己的修改不受影响。",
+			"tooMany": "独占路径最多 {{max}} 条（现在 {{listed}} 条）：每条都是一把有自己持有者的锁，只留真正需要的少数几处。",
+			"duplicate": "同一条独占路径只能列一次。",
+			"unassigned": "未指定持有者：任何代理写入都会被拒绝",
+			"otherTeam": "由你看不到的团队的代理持有",
+			"heldBy": "由 {{agent}} 持有 · {{team}}",
+			"release": "释放"
 		}
 	}
 }

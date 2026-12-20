@@ -89,6 +89,21 @@ export const ERROR_CATALOG = {
 		en: "Internal server error",
 	},
 
+	// --- teams -----------------------------------------------------------------
+	/**
+	 * A person drives a team coordinator (sends it a message, resumes, retries or edits a turn,
+	 * decides its pending requests) without write access to the team's project. The coordinator
+	 * merges into and moves the project's base, so a write grant on the coordinator held by a
+	 * read-only project member is not enough. The same holds for moving the team's base branch
+	 * (`PATCH` the team), which redirects every later merge and work item. 403: they can see the
+	 * coordinator.
+	 */
+	TEAM_COORDINATOR_PROJECT_WRITE_REQUIRED: {
+		status: 403,
+		code: "TEAM_COORDINATOR_PROJECT_WRITE_REQUIRED",
+		en: "Messaging or running a team coordinator, or changing its team's base branch, requires write access to its project",
+	},
+
 	// --- retired features ------------------------------------------------------
 	TUTORIAL_REMOVED: {
 		status: 410,
@@ -214,6 +229,17 @@ export const ERROR_CATALOG = {
 		status: 401,
 		code: "GIT_AUTH_REQUIRED",
 		en: "Git authentication required",
+	},
+	/**
+	 * A partial clone or promisor remote on a git not confirmed to honour `GIT_NO_LAZY_FETCH`
+	 * (git 2.45; probed by behaviour: "unsupported" is kept for the process, so an upgraded git
+	 * is seen after a restart; an inconclusive probe, which lands here too, is retried after a
+	 * backoff): teams and narrator worktrees refuse the repository.
+	 */
+	GIT_TOO_OLD_FOR_PARTIAL_CLONE: {
+		status: 409,
+		code: "GIT_TOO_OLD_FOR_PARTIAL_CLONE",
+		en: "This repository is a partial clone (or names a promisor remote) and this git is not confirmed to honour GIT_NO_LAZY_FETCH (git 2.45 or newer), so it could fetch missing objects through it: update git, then restart NarraFork so it checks again; if git is already 2.45 or newer the check failed and is retried automatically after a short wait",
 	},
 	GIT_REQUEST_CANCELLED: {
 		status: 499,

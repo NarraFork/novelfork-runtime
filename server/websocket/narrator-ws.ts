@@ -1,7 +1,10 @@
 import { ERROR_CATALOG } from "@shared/error-catalog";
 import { HUMAN_ATTENTION_CHANGED_WS_TYPE } from "@shared/human-attention";
 import type { CatchUpCursor } from "@shared/narrator-catch-up";
-import { NOTIFICATION_CENTER_CHANGED_WS_TYPE } from "@shared/notification-center";
+import {
+	NOTIFICATION_CENTER_CHANGED_WS_TYPE,
+	type NotificationKind,
+} from "@shared/notification-center";
 import {
 	TEXT_DOCUMENT_PACKET_BYTES,
 	TEXT_DOCUMENT_PAGE_CHARS,
@@ -24,12 +27,20 @@ import { toolInputStreamSource } from "../services/tool-input-stream-source";
 export const MAX_NARRATOR_SUBSCRIPTIONS_PER_CONNECTION =
 	NARRATOR_WS_MAX_SUBSCRIPTIONS_PER_CONNECTION;
 
+import {
+	DRAWIO_MAX_CHANGED_CELL_IDS,
+	DRAWIO_WS_SESSION_CHANGED,
+	DRAWIO_WS_SESSION_COUNT,
+	DRAWIO_WS_SESSION_CREATED,
+} from "@shared/drawio";
 import type { GitWorkspaceClientMessage } from "@shared/git-workspace-events";
-import { and, count as countFn, eq, inArray } from "drizzle-orm";
+import { and, count as countFn, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "../db";
 import { narrators, narratorToolCalls, terminals, users } from "../db/schema";
 import { updateBashTimeout } from "../lib/agent/tools/bash";
 import { listSessions as listBrowserSessions } from "../lib/browser/session";
+import { countSessions } from "../lib/drawio/session";
+import { AppError, ForbiddenError } from "../lib/errors";
 import { eventBus } from "../lib/event-bus";
 import { hotOnce, hotSafe } from "../lib/hot-safe";
 import { logger } from "../lib/logger";
@@ -37,6 +48,7 @@ import { parseSubstatus } from "../lib/narrator-utils";
 import { nugAvailabilityPoller } from "../lib/nug-availability-poller";
 import { getRuntimeProductIntegration } from "../lib/product-host";
 import { getUserLanguage } from "../lib/prompt-i18n";
+import { getSettingsRevision, subscribeSettingsChanges } from "../lib/settings";
 import { narratorWsMessageSchema } from "../lib/validators";
 import type {
 	BlockAllSkillsResult,
@@ -51,7 +63,7 @@ import type {
 import { resolveCommand } from "../services/command-service";
 import { editorFileSubscriptions } from "../services/editor-file-subscription";
 import { canReadNarrator, canWriteNarrator, NARRATOR_ACL_COLUMNS } from "../services/narrator-acl";
-import { getStreamingSnapshot, getSubagentOutputCounts } from "../services/narrator-event-handler";
+import { getStreamingSnapshot } from "../services/narrator-event-handler";
 import {
 	handleBlockAllSkillsCommand,
 	handleBlockSkillCommand,
@@ -73,12 +85,18 @@ import {
 	toBufferSummary,
 	updateBufferedMessage,
 } from "../services/narrator-session";
+import {
+	committedNarratorStatusPatch,
+	type NarratorStatusVersion,
+	narratorStatusPatchColumns,
+	nextNarratorStatusVersion,
+} from "../services/narrator-status-version";
 import { addStatsSubscriber, removeStatsSubscriber } from "../services/output-stats";
 import { permissionPolicyChanges } from "../services/permission-rule-service";
 import type { PublicShareConnectionLease } from "../services/public-narrator-share-connections";
 import {
 	isPublicToolSourceAllowed,
-	projectPublicNarratorEvent,
+	projectPublicNarratorEvent as projectPublicNarratorPayloadEvent,
 	rememberPublicToolIdentity,
 } from "../services/public-narrator-share-gen-ui";
 import {
@@ -87,6 +105,10 @@ import {
 	type VerifiedPublicShare,
 } from "../services/public-narrator-share-service";
 import { reasoningTranslationScheduler } from "../services/reasoning-translation-runtime";
+import {
+	canDriveTeamCoordinator,
+	isOwnQueuedInput,
+} from "../services/teams/coordinator-drive-access";
 import { readDecisionTarget, recordTeamPersonDecision } from "../services/teams/team-decisions";
 import {
 	bufferRealtimeMessage,
@@ -96,6 +118,7 @@ import {
 	drainCatchUpBuffer,
 } from "./catch-up-buffer";
 import { handleEditorFileMessage, releaseEditorFileSubscriptions } from "./editor-file-ws";
+import { registerExecutionDeviceChangeBroadcast } from "./execution-device-events";
 import { handleGitWorkspaceMessage, releaseGitWorkspaceSubscriptions } from "./git-workspace-ws";
 import { projectNarratorActivityEvent } from "./narrator-activity-projection";
 import {
@@ -104,6 +127,10 @@ import {
 	toBlockSnapshot,
 	toolOpened,
 } from "./narrator-block-protocol";
+import {
+	handleCommunicationMessage,
+	releaseCommunicationSubscriptions,
+} from "./narrator-communication-ws";
 import {
 	createCodexQuotaOverviewWsMessage,
 	type NarratorListStateSnapshotItem,
@@ -173,6 +200,7 @@ export type NarratorClientMessage =
 	| ReasoningTranslationVisibilityReport
 	| import("@shared/editor-file-events").EditorFileClientMessage
 	| import("@shared/outline-page-events").OutlinePageClientMessage
+	| import("@shared/narrator-communication").CommunicationClientMessage
 	| { type: "pong" }
 	| {
 			type: "subscribe";
@@ -201,7 +229,7 @@ export type NarratorClientMessage =
 	| { type: "remove_buffer"; narratorId: string; messageId: string }
 	| { type: "presence_join"; narratorId: string }
 	| { type: "presence_leave"; narratorId: string }
-	| { type: "chat_subscribe"; roomIds: string[] }
+	| { type: "chat_subscribe"; roomIds: string[]; requestId?: string }
 	| { type: "chat_unsubscribe"; roomIds: string[] }
 	| { type: "subscribe_stats" }
 	| { type: "unsubscribe_stats" }
@@ -382,6 +410,7 @@ function removeConnection(ws: NarratorWS): void {
 	releaseGitWorkspaceSubscriptions(ws);
 	releaseEditorFileSubscriptions(ws);
 	releaseOutlinePageSubscriptions(ws);
+	releaseCommunicationSubscriptions(ws);
 	releaseOutlineLive(ws);
 	const removed = connections.delete(ws);
 	if (removed && ws.data.publicShare) {
@@ -418,6 +447,11 @@ const chatRoomSubscribers = hotSafe(
 /** Per-connection ceiling, mirroring the narrator subscription cap's intent. */
 export const MAX_CHAT_ROOM_SUBSCRIPTIONS_PER_CONNECTION = 50;
 
+// Each owner needs its own ACK. Unsubscribe cancels every pending join for a room,
+// but another simultaneous subscribe must not invalidate an earlier owner's ACK.
+type PendingChatJoin = { requestId?: string };
+const pendingChatJoins = new WeakMap<NarratorWS, Map<string, Set<PendingChatJoin>>>();
+
 function addChatSubscription(ws: NarratorWS, roomId: string): void {
 	ws.data.subscribedChatRooms.add(roomId);
 	let subscribers = chatRoomSubscribers.get(roomId);
@@ -429,6 +463,7 @@ function addChatSubscription(ws: NarratorWS, roomId: string): void {
 }
 
 function removeChatSubscription(ws: NarratorWS, roomId: string): void {
+	pendingChatJoins.get(ws)?.delete(roomId);
 	ws.data.subscribedChatRooms.delete(roomId);
 	const subscribers = chatRoomSubscribers.get(roomId);
 	if (!subscribers) return;
@@ -923,6 +958,32 @@ permissionPolicyBridge.dispose = permissionPolicyChanges.on((event) => {
 	broadcastToNarrator(event.narratorId, event);
 });
 
+/** Status details are account-only; keep public broadcasts and snapshots on one whitelist. */
+function projectPublicNarratorEvent<T extends { type: string }>(
+	narratorId: string,
+	message: T,
+): T | null {
+	if (message.type !== "status_change" && message.type !== "substatus_change")
+		return projectPublicNarratorPayloadEvent(narratorId, message);
+	const source = message as Record<string, unknown>;
+	const projected: Record<string, unknown> = {};
+	for (const key of [
+		"type",
+		"narratorId",
+		"status",
+		"substatus",
+		"turnStartedAt",
+		"updatedAt",
+		"messageCount",
+		"statusEpoch",
+		"statusRevision",
+		"backgroundWorkActive",
+	]) {
+		if (Object.hasOwn(source, key)) projected[key] = source[key];
+	}
+	return projected as T;
+}
+
 function withSubscriptionRequestId<T extends Record<string, unknown>>(
 	message: T,
 	subscriptionRequestId?: string,
@@ -1110,7 +1171,11 @@ async function authorizeNarratorFrame(
 			// would only report "not found", and returning true here would mean a future
 			// registry that this resolver does not know about is silently unauthorized.
 			if (!ownerNarratorId) return false;
-			return await authorizeNarratorId(ownerNarratorId, principal, "write");
+			// Deciding a team coordinator's request resumes it: project write too, as on HTTP.
+			return (
+				(await authorizeNarratorId(ownerNarratorId, principal, "write")) &&
+				(await canDriveTeamCoordinator(ownerNarratorId, principal))
+			);
 		} catch (err) {
 			logger.warn("Narrator WS decision frame authorization failed", {
 				requestId,
@@ -1125,7 +1190,16 @@ async function authorizeNarratorFrame(
 	if (!narratorId) return true;
 
 	try {
-		return await authorizeNarratorId(narratorId, principal, needsWrite ? "write" : "read");
+		if (!needsWrite) return await authorizeNarratorId(narratorId, principal, "read");
+		if (!(await authorizeNarratorId(narratorId, principal, "write"))) return false;
+		// Queued input makes a team coordinator act on its project: project write too, as on the
+		// HTTP gate (`coordinator-drive-access.ts`). Withdrawing one's own queued input only makes
+		// it do less, so the narrator write grant is enough for that; clearing the whole queue
+		// (`cancel_buffer`) may withdraw other people's and stays refused.
+		if (await canDriveTeamCoordinator(narratorId, principal)) return true;
+		return (
+			msg.type === "remove_buffer" && (await isOwnQueuedInput(narratorId, msg.messageId, userId))
+		);
 	} catch (err) {
 		// Fail closed: a failed check must never be read as approval.
 		logger.warn("Narrator WS frame authorization failed", {
@@ -1222,10 +1296,11 @@ type NarratorStatusRow = {
 	status: string;
 	substatus: string | null;
 	turnStartedAt: string | null;
-};
+} & NarratorStatusVersion;
 
-async function loadStatusRows(narratorIds: string[]): Promise<NarratorStatusRow[]> {
+function loadStatusRows(narratorIds: string[]): NarratorStatusRow[] {
 	if (narratorIds.length === 0) return [];
+	const version = nextNarratorStatusVersion();
 	return db
 		.select({
 			id: narrators.id,
@@ -1234,7 +1309,9 @@ async function loadStatusRows(narratorIds: string[]): Promise<NarratorStatusRow[
 			turnStartedAt: narrators.turnStartedAt,
 		})
 		.from(narrators)
-		.where(inArray(narrators.id, narratorIds));
+		.where(inArray(narrators.id, narratorIds))
+		.all()
+		.map((row) => ({ ...row, ...version }));
 }
 
 function toListStateSnapshotItem(row: NarratorStatusRow): NarratorListStateSnapshotItem {
@@ -1243,12 +1320,26 @@ function toListStateSnapshotItem(row: NarratorStatusRow): NarratorListStateSnaps
 		status: row.status,
 		substatus: parseSubstatus(row.substatus),
 		turnStartedAt: row.turnStartedAt ?? undefined,
+		statusEpoch: row.statusEpoch,
+		statusRevision: row.statusRevision,
 	};
 }
 
 // Panel snapshots retain the existing per-narrator status_change behavior.
 async function sendStatusSnapshot(ws: NarratorWS, narratorIds: string[]): Promise<void> {
-	const rows = await loadStatusRows(narratorIds);
+	if (narratorIds.length === 0) return;
+	// Allocate before the synchronous read, never after the occupancy await below.
+	const version = nextNarratorStatusVersion();
+	// Panel-only detail columns: high-cardinality list snapshots must stay lightweight.
+	const rows = db
+		.select({
+			id: narrators.id,
+			...narratorStatusPatchColumns,
+		})
+		.from(narrators)
+		.where(inArray(narrators.id, narratorIds))
+		.all()
+		.map((row) => ({ ...row, ...version }));
 	// Replay the done-transition suppression flag: an idle+unread narrator whose
 	// background work is still running must not re-trigger the client's sound/PWA
 	// on (re)subscribe. Consumed by RecentTabs' shared-connection listener, which
@@ -1278,6 +1369,7 @@ async function sendStatusSnapshot(ws: NarratorWS, narratorIds: string[]): Promis
 			!safeSend(ws, {
 				type: "status_change",
 				...item,
+				...(await committedNarratorStatusPatch(row.id, row)),
 				...(backgroundWorkActive ? { backgroundWorkActive } : {}),
 			})
 		)
@@ -1453,6 +1545,25 @@ function sendRuntimeSnapshot(ws: NarratorWS, narratorIds: string[], requestId?: 
 				return;
 			}
 		}
+
+		// draw.io 会话数量可能来自磁盘懒加载，因此单独异步补发，绝不阻塞
+		// 这条同步的快照路径；`safeSend` 自己处理已关闭的连接。
+		void countSessions(id)
+			.then((drawioCount) => {
+				if (drawioCount <= 0) return;
+				safeSend(
+					ws,
+					withSubscriptionRequestId(
+						{
+							type: DRAWIO_WS_SESSION_COUNT,
+							narratorId: id,
+							count: drawioCount,
+						},
+						requestId,
+					),
+				);
+			})
+			.catch(() => {});
 	}
 }
 
@@ -1470,7 +1581,6 @@ function sendStreamingSnapshot(ws: NarratorWS, narratorIds: string[], requestId?
 						provider: snap?.provider,
 						streamingBlocks: snap?.streamingBlocks ?? [],
 						toolChunks: [...(snap?.toolChunks.values() ?? [])],
-						subagentOutputCounts: getSubagentOutputCounts(id),
 					},
 					requestId,
 				),
@@ -1840,7 +1950,7 @@ const notificationCenterPending = hotSafe(
 		new Map<
 			string,
 			{
-				kinds?: Set<"chat_message" | "permission_request">;
+				kinds?: Set<NotificationKind>;
 				timer?: ReturnType<typeof setTimeout>;
 			}
 		>(),
@@ -1863,10 +1973,7 @@ function flushNotificationCenterBroadcast(userId: string): void {
 	broadcastToUser(userId, frame);
 }
 
-function scheduleNotificationCenterBroadcast(
-	userId: string,
-	kinds?: Array<"chat_message" | "permission_request">,
-): void {
+function scheduleNotificationCenterBroadcast(userId: string, kinds?: NotificationKind[]): void {
 	if (!userId) return;
 	let pending = notificationCenterPending.get(userId);
 	if (!pending) {
@@ -1900,6 +2007,13 @@ export function broadcastToAll(message: Record<string, unknown>): void {
 			removeConnection(ws);
 		}
 	}
+}
+
+// A revision-only hint: clients re-read their own bounded projections after authorization.
+if (hotOnce("narrafork.settingsRuntimeWs.listenersRegistered")) {
+	subscribeSettingsChanges(() => {
+		broadcastToAll({ type: "settings_runtime_changed", revision: getSettingsRevision() });
+	});
 }
 
 // A separate hot-reload key activates this bridge in already-running development modules.
@@ -1948,7 +2062,13 @@ async function broadcastTerminalCount(narratorId: string | null) {
 	const row = await db
 		.select({ count: countFn() })
 		.from(terminals)
-		.where(and(eq(terminals.narratorId, narratorId), eq(terminals.status, "running")))
+		.where(
+			and(
+				eq(terminals.narratorId, narratorId),
+				eq(terminals.status, "running"),
+				isNull(terminals.worktreeResourceId),
+			),
+		)
 		.get();
 	broadcastToNarrator(narratorId, {
 		type: "terminal_count_changed",
@@ -1996,6 +2116,40 @@ function debouncedBrowserSessionCount(narratorId: string) {
 	);
 }
 
+// === draw.io session lifecycle listeners ===
+
+const pendingDrawioBroadcasts = new Map<string, ReturnType<typeof setTimeout>>();
+
+/**
+ * draw.io 会话数量。
+ *
+ * `countSessions` 会懒加载磁盘上的会话，因此是异步的；广播保持非阻塞，
+ * 失败只记 debug——徽标数字不该让任何请求或连接变慢。
+ */
+function broadcastDrawioSessionCount(narratorId: string): void {
+	void countSessions(narratorId)
+		.then((count) => {
+			broadcastToNarrator(narratorId, {
+				type: DRAWIO_WS_SESSION_COUNT,
+				narratorId,
+				count,
+			});
+		})
+		.catch(() => {});
+}
+
+function debouncedDrawioSessionCount(narratorId: string) {
+	const existing = pendingDrawioBroadcasts.get(narratorId);
+	if (existing) clearTimeout(existing);
+	pendingDrawioBroadcasts.set(
+		narratorId,
+		setTimeout(() => {
+			pendingDrawioBroadcasts.delete(narratorId);
+			broadcastDrawioSessionCount(narratorId);
+		}, 100),
+	);
+}
+
 // === Browser session visual change listener ===
 
 const pendingBrowserVisualBroadcasts = new Map<string, ReturnType<typeof setTimeout>>();
@@ -2024,6 +2178,8 @@ function debouncedBrowserVisualChange(narratorId: string, sessionId: string) {
 // duplicate handlers — causing N× DB queries and WS broadcasts.
 
 if (hotOnce("narrafork.narratorWs.listenersRegistered")) {
+	registerExecutionDeviceChangeBroadcast(broadcastToAll);
+
 	eventBus.on("terminal:created", (event) => {
 		debouncedTerminalCount(event.narratorId);
 	});
@@ -2046,6 +2202,34 @@ if (hotOnce("narrafork.narratorWs.listenersRegistered")) {
 
 	eventBus.on("browser:session_visual_change", (event) => {
 		debouncedBrowserVisualChange(event.narratorId, event.sessionId);
+	});
+
+	eventBus.on("drawio:session_created", (event) => {
+		broadcastToNarrator(event.narratorId, {
+			type: DRAWIO_WS_SESSION_CREATED,
+			narratorId: event.narratorId,
+			sessionId: event.sessionId,
+			title: event.title,
+		});
+		debouncedDrawioSessionCount(event.narratorId);
+	});
+
+	eventBus.on("drawio:session_changed", (event) => {
+		const changed = event.changedCellIds;
+		broadcastToNarrator(event.narratorId, {
+			type: DRAWIO_WS_SESSION_CHANGED,
+			narratorId: event.narratorId,
+			sessionId: event.sessionId,
+			revision: event.revision,
+			updatedBy: event.updatedBy,
+			...(changed && changed.length > 0
+				? { changedCellIds: changed.slice(0, DRAWIO_MAX_CHANGED_CELL_IDS) }
+				: {}),
+		});
+	});
+
+	eventBus.on("drawio:session_closed", (event) => {
+		debouncedDrawioSessionCount(event.narratorId);
 	});
 
 	// === Narrator WS broadcast (peripheral services emit this to decouple) ===
@@ -2134,6 +2318,15 @@ export const handleNarratorWS = {
 		}
 		ws.data.lastPongAt = Date.now();
 		addConnection(ws);
+		if (ws.data.userId && !ws.data.publicShare) {
+			// Close the initial HTTP -> WS gap without forcing a second GET when the
+			// already-returned bounded projection is at this revision.
+			safeSend(ws, {
+				type: "settings_runtime_changed",
+				revision: getSettingsRevision(),
+				initial: true,
+			});
+		}
 	},
 
 	async message(ws: NarratorWS, parsed: NarratorClientMessage) {
@@ -2185,6 +2378,10 @@ export const handleNarratorWS = {
 		}
 
 		switch (msg.type) {
+			case "communication_subscribe":
+			case "communication_unsubscribe":
+				handleCommunicationMessage(ws, msg);
+				break;
 			case "reasoning_translation_visibility":
 				setTranslationDemand(ws, msg);
 				break;
@@ -2545,44 +2742,91 @@ export const handleNarratorWS = {
 				break;
 			}
 			case "chat_subscribe": {
-				const userId = ws.data.userId;
-				if (!userId) {
-					// Public-share reader: exactly the share's own discussion room, nothing
-					// else. Revalidated so a revoked link cannot keep the room feed.
-					const share = ws.data.publicShare;
-					if (!share) break;
-					let liveShare: VerifiedPublicShare;
-					try {
-						liveShare = revalidatePublicShare(share);
-					} catch {
-						break;
-					}
-					for (const roomId of msg.roomIds) {
-						if (roomId !== liveShare.roomId) continue;
-						if (ws.data.subscribedChatRooms.has(roomId)) continue;
-						addChatSubscription(ws, roomId);
-					}
-					break;
+				let pending = pendingChatJoins.get(ws);
+				if (!pending) {
+					pending = new Map();
+					pendingChatJoins.set(ws, pending);
 				}
-				const { assertCanRead } = await import("../services/chat-service");
-				for (const roomId of msg.roomIds) {
-					if (ws.data.subscribedChatRooms.has(roomId)) continue;
-					if (ws.data.subscribedChatRooms.size >= MAX_CHAT_ROOM_SUBSCRIPTIONS_PER_CONNECTION) {
-						safeSend(ws, {
-							type: "error",
-							message: "Too many chat room subscriptions on one connection",
-						});
-						break;
+				const intents = [...new Set(msg.roomIds)].map((roomId) => {
+					const token: PendingChatJoin = { requestId: msg.requestId };
+					let tokens = pending.get(roomId);
+					if (!tokens) {
+						tokens = new Set();
+						pending.set(roomId, tokens);
 					}
-					// The single delivery-side authorization point. A room the caller
-					// cannot read never enters the index, so it can never be delivered.
+					tokens.add(token);
+					return { roomId, token };
+				});
+				const { assertCanRead, readChatTailSeq } = await import("../services/chat-service");
+				for (const { roomId, token } of intents) {
+					const current = () => connections.has(ws) && pending.get(roomId)?.has(token);
+					if (!current()) continue;
 					try {
-						await assertCanRead(roomId, userId);
-					} catch {
-						logger.debug("Chat subscribe denied", { roomId, userId });
-						continue;
+						// Reauthorize even an existing join: a resumed window needs a fresh
+						// verdict, not the authority of its previous subscription.
+						try {
+							if (ws.data.userId) {
+								await assertCanRead(roomId, ws.data.userId);
+							} else {
+								const share = ws.data.publicShare;
+								if (!share || revalidatePublicShare(share).roomId !== roomId)
+									throw new ForbiddenError("Discussion unavailable");
+							}
+						} catch (error) {
+							// Operational failures must retain the window, not masquerade as
+							// permission loss (which tells the client to clear its old content).
+							if (!(error instanceof AppError) || ![403, 404].includes(error.statusCode))
+								throw error;
+							if (!current()) continue;
+							const denied = pending.get(roomId);
+							removeChatSubscription(ws, roomId);
+							// Evict every waiting owner with an explicit verdict, not a timeout
+							// that would leave one panel retaining content it can no longer read.
+							for (const attempt of denied ?? []) {
+								if (!attempt.requestId) continue;
+								safeSend(ws, {
+									type: "chat:subscription_denied",
+									roomId,
+									requestId: attempt.requestId,
+									status: 403,
+								});
+							}
+							continue;
+						}
+						if (!current()) continue;
+						if (
+							!ws.data.subscribedChatRooms.has(roomId) &&
+							ws.data.subscribedChatRooms.size >= MAX_CHAT_ROOM_SUBSCRIPTIONS_PER_CONNECTION
+						) {
+							safeSend(ws, {
+								type: "error",
+								message: "Too many chat room subscriptions on one connection",
+							});
+							continue;
+						}
+						addChatSubscription(ws, roomId);
+						if (msg.requestId) {
+							// Join first, THEN read the ceiling. Messages committed in between
+							// are covered by live delivery and/or this fixed recovery interval.
+							const tailSeq = await readChatTailSeq(roomId);
+							if (!current()) continue;
+							safeSend(ws, {
+								type: "chat:subscribed",
+								roomId,
+								requestId: msg.requestId,
+								tailSeq,
+							});
+						}
+					} catch (error) {
+						logger.warn("Chat subscribe failed", { roomId, error: String(error) });
+						if (current()) {
+							safeSend(ws, { type: "error", message: "Chat subscription temporarily unavailable" });
+						}
+					} finally {
+						const tokens = pending.get(roomId);
+						tokens?.delete(token);
+						if (tokens?.size === 0) pending.delete(roomId);
 					}
-					addChatSubscription(ws, roomId);
 				}
 				break;
 			}

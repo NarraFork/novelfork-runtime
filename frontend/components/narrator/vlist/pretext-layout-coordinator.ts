@@ -36,6 +36,8 @@ import {
 import {
 	firstScreenPageSizeForLod,
 	invalidatePretextDocumentTail,
+	loadPretextDocumentAround,
+	loadPretextDocumentNewer,
 	loadPretextDocumentOlder,
 	loadPretextDocumentTail,
 	type PretextDocumentInput,
@@ -103,8 +105,12 @@ export interface PretextLayoutCoordinatorSnapshot {
 	scrollTopSmoothFollow?: boolean;
 	/** More (older) messages exist above the loaded window. */
 	hasPrev?: boolean;
+	/** More (newer) messages exist below the loaded window (detached historical slice). */
+	hasNext?: boolean;
 	/** An older-page fetch is in flight (drives the load indicator). */
 	loadingOlder?: boolean;
+	/** A newer-page fetch is in flight (drives the downward load indicator). */
+	loadingNewer?: boolean;
 	/**
 	 * Wall-clock cost (ms) of the most recent layout build.
 	 *
@@ -191,6 +197,11 @@ export class PretextLayoutCoordinator {
 	private narratorId: string | undefined;
 	private loadOptions: PretextDocumentLoadOptions = {};
 	private loadingOlder = false;
+	private loadingNewer = false;
+	private suspended = false;
+	private olderController: AbortController | undefined;
+	private newerController: AbortController | undefined;
+	private aroundController: AbortController | undefined;
 	/**
 	 * The in-flight upward page, so a second caller can AWAIT it instead of being
 	 * told "0 prepended" and looping against a window that is about to grow.
@@ -201,6 +212,7 @@ export class PretextLayoutCoordinator {
 	 * fetching this page" for "there is nothing more to load".
 	 */
 	private pendingOlder: Promise<number> | null = null;
+	private pendingNewer: Promise<number> | null = null;
 	/**
 	 * Last committed build options + viewport, retained so an out-of-band mutation
 	 * (e.g. a compact_progress tick that patches an already-loaded message in place)
@@ -242,6 +254,7 @@ export class PretextLayoutCoordinator {
 	 * second fetch — it only updates the params the single fetch commits with.
 	 */
 	private pendingLoad: {
+		controller: AbortController;
 		narratorId: string;
 		generation: number;
 		buildOptions: PretextLayoutBuildOptions;
@@ -266,8 +279,8 @@ export class PretextLayoutCoordinator {
 		viewportHeight = 0,
 		opts: { forceReload?: boolean; restoreOverrides?: ReadonlyMap<string, number> } = {},
 	): Promise<PretextLayoutCoordinatorSnapshot> {
-		if (this.sessionEpoch !== pretextSessionEpoch())
-			throw new DOMException("Coordinator session retired", "AbortError");
+		if (this.suspended || this.sessionEpoch !== pretextSessionEpoch())
+			throw new DOMException("Coordinator suspended or session retired", "AbortError");
 		// Coalesce: reuse an in-flight tail fetch for the same narrator instead of
 		// issuing a duplicate request. Re-target it to the latest build options so
 		// it commits once at the final width/LOD. forceReload always restarts.
@@ -283,6 +296,11 @@ export class PretextLayoutCoordinator {
 			return pending.promise;
 		}
 
+		pending?.controller.abort();
+		this.olderController?.abort();
+		this.newerController?.abort();
+		this.aroundController?.abort();
+		this.aroundController = undefined;
 		const generation = this.advanceGeneration();
 		if (this.narratorId !== narratorId) {
 			this.mathScanCursor = createMathScanCursor();
@@ -292,7 +310,9 @@ export class PretextLayoutCoordinator {
 		this.loadOptions = loadOptions;
 		this.current = { ...this.current, status: "loading", error: undefined };
 		this.emit();
+		const controller = new AbortController();
 		const entry: NonNullable<PretextLayoutCoordinator["pendingLoad"]> = {
+			controller,
 			narratorId,
 			generation,
 			buildOptions,
@@ -307,6 +327,9 @@ export class PretextLayoutCoordinator {
 		// number of rows fetched, so it never triggers a second request.
 		const tailLoadOptions: PretextDocumentLoadOptions = {
 			...loadOptions,
+			signal: loadOptions.signal
+				? AbortSignal.any([loadOptions.signal, controller.signal])
+				: controller.signal,
 			firstScreenPageSize:
 				loadOptions.firstScreenPageSize ?? firstScreenPageSizeForLod(buildOptions.lod),
 		};
@@ -381,11 +404,14 @@ export class PretextLayoutCoordinator {
 		getHeightOverrides?: () => ReadonlyMap<string, number> | undefined,
 	): Promise<number> {
 		const previous = this.input;
-		if (!previous?.hasPrev || this.narratorId == null) return 0;
+		if (this.suspended || !previous?.hasPrev || this.narratorId == null) return 0;
 		// Join the in-flight page rather than reporting "nothing prepended": the
 		// awaitable jump path uses the resolved count to decide whether to page
 		// again, and a premature 0 would end the jump one page short of its target.
 		if (this.loadingOlder) return this.pendingOlder ?? 0;
+		// Paging changes the canonical window, unlike a geometry rebuild.
+		this.pendingWindowRefresh?.controller.abort();
+		this.pendingWindowRefresh = undefined;
 		this.loadingOlder = true;
 		const promise = this.runLoadOlder(previous, buildOptions, getView, getHeightOverrides);
 		this.pendingOlder = promise;
@@ -402,10 +428,18 @@ export class PretextLayoutCoordinator {
 		const generation = this.generation;
 		const previousTotalHeight = this.current.index?.totalHeight ?? 0;
 		const resizeEpoch = this.resizeEpoch;
+		const controller = new AbortController();
+		this.olderController = controller;
+		const signal = this.loadOptions.signal
+			? AbortSignal.any([this.loadOptions.signal, controller.signal])
+			: controller.signal;
 		this.current = { ...this.current, loadingOlder: true };
 		this.emit();
 		try {
-			const next = await loadPretextDocumentOlder(this.narratorId, previous, this.loadOptions);
+			const next = await loadPretextDocumentOlder(this.narratorId, previous, {
+				...this.loadOptions,
+				signal,
+			});
 			if (generation !== this.generation) return 0;
 			// An older page may introduce the document's first formula; resolved before
 			// the prepend commits so the newly prepended rows are never re-measured.
@@ -466,14 +500,194 @@ export class PretextLayoutCoordinator {
 			this.emit();
 			throw error;
 		} finally {
-			this.loadingOlder = false;
-			this.pendingOlder = null;
-			// Repair a stale spinner flag even if a concurrent rebuild/reload bumped
-			// the generation while this fetch was in flight (that commit captured
-			// loadingOlder=true). Never resurrect a snapshot from an older generation.
-			if (this.current.loadingOlder) {
-				this.current = { ...this.current, loadingOlder: false };
+			if (this.olderController === controller) {
+				this.olderController = undefined;
+				this.loadingOlder = false;
+				this.pendingOlder = null;
+				// Never let a retired page clear a newer page's spinner.
+				if (this.current.loadingOlder) {
+					this.current = { ...this.current, loadingOlder: false };
+					this.emit();
+				}
+			}
+		}
+	}
+
+	/**
+	 * Replace the loaded window with a bounded slice centered around `targetSeq`.
+	 * Used by long-range jumps so reaching an early message in a deep session does
+	 * not fetch or measure intermediate/tail pages.
+	 */
+	async loadAround(
+		targetSeq: number,
+		buildOptions: PretextLayoutBuildOptions,
+		viewportHeight = 0,
+	): Promise<PretextLayoutCoordinatorSnapshot> {
+		if (this.suspended || this.sessionEpoch !== pretextSessionEpoch())
+			throw new DOMException("Coordinator suspended or session retired", "AbortError");
+		const narratorId = this.narratorId;
+		if (!narratorId) return this.current;
+		// Preserve the tail snapshot in cache before detaching to a historical slice.
+		if (this.input && !this.input.hasNext) this.publishDocumentSnapshot();
+		this.pendingLoad?.controller.abort();
+		this.pendingLoad = null;
+		this.olderController?.abort();
+		this.newerController?.abort();
+		this.aroundController?.abort();
+		const controller = new AbortController();
+		this.aroundController = controller;
+		const resizeEpoch = this.resizeEpoch;
+		const aroundLoadOptions: PretextDocumentLoadOptions = {
+			...this.loadOptions,
+			signal: this.loadOptions.signal
+				? AbortSignal.any([this.loadOptions.signal, controller.signal])
+				: controller.signal,
+			firstScreenPageSize:
+				this.loadOptions.firstScreenPageSize ?? firstScreenPageSizeForLod(buildOptions.lod),
+		};
+		// Live tail output (streaming deltas, appends, resizes) while the around
+		// fetch is in flight bumps `this.generation` but must NOT cancel an explicit
+		// jump away from the tail. Only abort/reset/load/suspend or a newer jump
+		// supersedes `this.aroundController`.
+		const isAroundCurrent = () =>
+			!controller.signal.aborted &&
+			this.aroundController === controller &&
+			!this.suspended &&
+			this.sessionEpoch === pretextSessionEpoch();
+		try {
+			const input = await loadPretextDocumentAround(narratorId, targetSeq, aroundLoadOptions);
+			if (!isAroundCurrent()) return this.current;
+			await this.prepareKatex(input);
+			if (!isAroundCurrent()) return this.current;
+			const commitGeneration = this.advanceGeneration();
+			this.input = input;
+			this.structureVersion = input.messageVersion;
+			const resized = resizeEpoch !== this.resizeEpoch || this.current.resizePreview === true;
+			const targetBuild = resized ? (this.lastBuildOptions ?? buildOptions) : buildOptions;
+			return this.commitLayout(
+				input,
+				targetBuild,
+				undefined,
+				viewportHeight,
+				commitGeneration,
+				undefined,
+				"ready",
+			);
+		} catch (error) {
+			if (!isAroundCurrent()) return this.current;
+			this.current = {
+				...this.current,
+				error: error instanceof Error ? error : new Error(String(error)),
+			};
+			this.emit();
+			throw error;
+		} finally {
+			if (this.aroundController === controller) {
+				this.aroundController = undefined;
+			}
+		}
+	}
+
+	/**
+	 * Fetch the next newer page (downward pagination) for a detached historical
+	 * window and append it without shifting the reader's current scroll position.
+	 */
+	async loadNewer(
+		buildOptions: PretextLayoutBuildOptions,
+		getView: () => PrependView = () => ({ scrollTop: 0, pinnedToBottom: false, viewportHeight: 0 }),
+		getHeightOverrides?: () => ReadonlyMap<string, number> | undefined,
+	): Promise<number> {
+		if (this.loadingNewer) return this.pendingNewer ?? 0;
+		const previous = this.input;
+		const narratorId = this.narratorId;
+		if (
+			this.suspended ||
+			this.sessionEpoch !== pretextSessionEpoch() ||
+			this.current.status !== "ready" ||
+			!previous ||
+			!narratorId ||
+			!previous.hasNext
+		) {
+			return 0;
+		}
+		const run = this.runLoadNewer(narratorId, previous, buildOptions, getView, getHeightOverrides);
+		this.pendingNewer = run;
+		return run;
+	}
+
+	private async runLoadNewer(
+		narratorId: string,
+		previous: PretextDocumentInput,
+		buildOptions: PretextLayoutBuildOptions,
+		getView: () => PrependView,
+		getHeightOverrides?: () => ReadonlyMap<string, number> | undefined,
+	): Promise<number> {
+		const generation = this.generation;
+		const resizeEpoch = this.resizeEpoch;
+		const controller = new AbortController();
+		this.newerController = controller;
+		this.loadingNewer = true;
+		this.current = { ...this.current, loadingNewer: true };
+		this.emit();
+		try {
+			const next = await loadPretextDocumentNewer(narratorId, previous, {
+				...this.loadOptions,
+				signal: this.loadOptions.signal
+					? AbortSignal.any([this.loadOptions.signal, controller.signal])
+					: controller.signal,
+			});
+			if (generation !== this.generation) return 0;
+			const added = next.messages.length - previous.messages.length;
+			await this.prepareKatex(next);
+			if (generation !== this.generation) return 0;
+			this.input = next;
+			if (added === 0) {
+				this.current = { ...this.current, input: next, hasNext: next.hasNext };
 				this.emit();
+				return 0;
+			}
+			const view = getView();
+			const resized = resizeEpoch !== this.resizeEpoch || this.current.resizePreview === true;
+			const targetBuild = resized ? (this.lastBuildOptions ?? buildOptions) : buildOptions;
+			const heightOverrides = resized ? getHeightOverrides?.() : undefined;
+			const anchor =
+				resized && this.current.index
+					? captureCoordinatorAnchor(
+							indexWithHeightOverrides(this.current.index, heightOverrides),
+							view,
+						)
+					: undefined;
+			const restoreOverrides = resized
+				? this.heightOverridesAtWidth(targetBuild.contentWidth, heightOverrides)
+				: undefined;
+			this.commitLayout(
+				next,
+				targetBuild,
+				anchor,
+				view.viewportHeight,
+				generation,
+				undefined,
+				"ready",
+				restoreOverrides,
+			);
+			return added;
+		} catch (error) {
+			if (generation !== this.generation) return 0;
+			this.current = {
+				...this.current,
+				error: error instanceof Error ? error : new Error(String(error)),
+			};
+			this.emit();
+			throw error;
+		} finally {
+			if (this.newerController === controller) {
+				this.newerController = undefined;
+				this.loadingNewer = false;
+				this.pendingNewer = null;
+				if (this.current.loadingNewer) {
+					this.current = { ...this.current, loadingNewer: false };
+					this.emit();
+				}
 			}
 		}
 	}
@@ -484,7 +698,7 @@ export class PretextLayoutCoordinator {
 		viewportHeight = 0,
 	): PretextLayoutCoordinatorSnapshot {
 		if (!this.input) throw new Error("cannot rebuild layout before document input is loaded");
-		const generation = this.advanceGeneration();
+		const generation = this.advanceGeneration(true);
 		this.current = { ...this.current, status: "computing", error: undefined };
 		this.emit();
 		return this.commitLayout(this.input, buildOptions, anchor, viewportHeight, generation);
@@ -703,12 +917,23 @@ export class PretextLayoutCoordinator {
 	 *
 	 * Returns false when nothing was appended, so the caller can decide to reload.
 	 */
-	appendMessage(message: TreeMessage, isSubagent: boolean, getView?: () => PrependView): boolean {
+	appendMessage(message: TreeMessage, getView?: () => PrependView): boolean {
 		if (!this.input || !this.lastBuildOptions) return false;
-		const result = appendLoadedMessage(this.input.messages, message, isSubagent);
+		// Detached historical slice: newly arriving tail messages live beyond
+		// `hasNext`, so ignore them without appending a gap or forcing a reload.
+		if (this.input.hasNext) return true;
+		const result = appendLoadedMessage(this.input.messages, message);
 		if (!result.appended) return false;
 		this.structureVersion = undefined;
-		this.input = { ...this.input, messages: result.messages as TreeMessage[] };
+		const messageSeq = typeof message.seq === "number" ? message.seq : null;
+		this.input = {
+			...this.input,
+			messages: result.messages as TreeMessage[],
+			...(messageSeq != null &&
+			(this.input.newestLoadedSeq == null || messageSeq > this.input.newestLoadedSeq)
+				? { newestLoadedSeq: messageSeq }
+				: {}),
+		};
 		// The persisted form of a streamed answer arrives here, so it is the second
 		// place a document's first formula can appear with no fetch to await.
 		this.scheduleKatexForSyncPath([message], getView);
@@ -734,23 +959,52 @@ export class PretextLayoutCoordinator {
 	 * Existing rows are replaced in place so delivery-state transitions repaint without
 	 * creating a second bubble; genuinely new tail rows use the append path's geometry.
 	 */
-	upsertMessage(message: TreeMessage, isSubagent: boolean, getView?: () => PrependView): boolean {
+	upsertMessage(message: TreeMessage, getView?: () => PrependView): boolean {
 		const ask = askInPassingBlock(message);
 		if (ask) this.askMutationEpoch++;
 		if (!this.input || !this.lastBuildOptions) return false;
 		if (ask && this.deletedMessageIds.has(message.id)) return true;
 		const existed = this.input.messages.some((row) => row.id === message.id);
+		const askAnchoredInWindow =
+			!!ask && this.input.messages.some((row) => row.id === ask.sourceMessageId);
+		// Detached historical slice: new messages beyond `newestLoadedSeq` belong to
+		// the unloaded tail; keep the reader anchored in their historical window.
+		// Exception: an Ask in Passing card anchored to a loaded row (including the
+		// last loaded row, where the card receives seq = newestLoadedSeq + 1) must
+		// still be synced into the window.
+		if (this.input.hasNext && !existed && !askAnchoredInWindow) {
+			const messageSeq = typeof message.seq === "number" ? message.seq : null;
+			if (
+				messageSeq == null ||
+				this.input.newestLoadedSeq == null ||
+				messageSeq > this.input.newestLoadedSeq
+			) {
+				return true;
+			}
+		}
 		const askResult = ask
 			? syncAskInPassingMessage(this.input.messages, message, this.structureVersion)
 			: undefined;
 		// A declined ask is structurally ambiguous: never fall through to a generic
 		// append just because its stale seq happens to exceed our tail.
 		if (ask && !askResult) return false;
-		const result = askResult ?? upsertLoadedMessage(this.input.messages, message, isSubagent);
+		const result = askResult ?? upsertLoadedMessage(this.input.messages, message);
 		if (askResult && !existed) this.structureVersion = message.askInsertVersion;
 		else if (result.changed && !ask) this.structureVersion = undefined;
 		if (!result.changed) return !!askResult;
-		this.input = { ...this.input, messages: result.messages as TreeMessage[] };
+		let nextNewestLoadedSeq = this.input.newestLoadedSeq ?? null;
+		for (const row of result.messages) {
+			if (typeof row.seq === "number" && Number.isFinite(row.seq)) {
+				if (nextNewestLoadedSeq == null || row.seq > nextNewestLoadedSeq) {
+					nextNewestLoadedSeq = row.seq;
+				}
+			}
+		}
+		this.input = {
+			...this.input,
+			messages: result.messages as TreeMessage[],
+			newestLoadedSeq: nextNewestLoadedSeq,
+		};
 		this.scheduleKatexForSyncPath([message], getView);
 		const view = getView?.();
 		const anchor =
@@ -777,15 +1031,19 @@ export class PretextLayoutCoordinator {
 			this.pendingWindowRefresh?.controller.abort();
 			this.pendingWindowRefresh = undefined;
 		}
-		return ++this.generation;
+		const generation = ++this.generation;
+		// Geometry is not canonical invalidation: retarget the pending read's commit
+		// fence while keeping its transport and live getView anchor intact.
+		if (preserveWindowRefresh && this.pendingWindowRefresh)
+			this.pendingWindowRefresh.generation = generation;
+		return generation;
 	}
 
 	private denyCachedWindow(narratorId: string, error: unknown): void {
 		// Never leave unauthorized cached text visible, nor reuse its tail handoff.
 		invalidateCachedPretextDocument(narratorId);
 		invalidatePretextDocumentTail(narratorId);
-		this.advanceGeneration();
-		this.pendingLoad = null;
+		this.cancel();
 		this.input = undefined;
 		this.structureVersion = undefined;
 		this.streamingMessage = null;
@@ -802,10 +1060,12 @@ export class PretextLayoutCoordinator {
 		return this.refreshCurrentWindow(getView);
 	}
 
-	/** Revalidate the loaded window by stable head ID; cached input is never freshness evidence. */
+	/** Revalidate canonical data independently of geometry-only commits. */
 	refreshCurrentWindow(getView: () => PrependView, windowTimeoutMs = 10_000): Promise<boolean> {
-		if (this.sessionEpoch !== pretextSessionEpoch())
-			return Promise.reject(new DOMException("Coordinator session retired", "AbortError"));
+		if (this.suspended || this.sessionEpoch !== pretextSessionEpoch())
+			return Promise.reject(
+				new DOMException("Coordinator suspended or session retired", "AbortError"),
+			);
 		const input = this.input;
 		const narratorId = this.narratorId;
 		const generation = this.generation;
@@ -823,7 +1083,8 @@ export class PretextLayoutCoordinator {
 			return previous.promise;
 		previous?.controller.abort();
 		const controller = new AbortController();
-		const parentSignal = this.loadOptions.signal;
+		const loadOptions = this.loadOptions;
+		const parentSignal = loadOptions.signal;
 		const parentAbort = () => controller.abort(parentSignal?.reason);
 		const unsubscribeSession = onPretextSessionChange(() => controller.abort());
 		if (parentSignal?.aborted) parentAbort();
@@ -839,22 +1100,36 @@ export class PretextLayoutCoordinator {
 		const current = () =>
 			this.pendingWindowRefresh === entry &&
 			!controller.signal.aborted &&
+			!this.suspended &&
 			this.narratorId === narratorId &&
-			this.generation === generation &&
+			this.generation === entry.generation &&
 			pretextSessionEpoch() === sessionEpoch;
 		const superseded = () => new DOMException("Window refresh superseded", "AbortError");
 		entry.promise = (async () => {
 			let committing = false;
 			try {
-				const next = await refreshPretextDocumentWindow(narratorId, input, {
-					...this.loadOptions,
-					signal: controller.signal,
-					windowTimeoutMs,
-				});
+				let next = loadOptions.refreshWindow
+					? await loadOptions.refreshWindow({
+							narratorId,
+							window: input,
+							signal: controller.signal,
+						})
+					: await refreshPretextDocumentWindow(narratorId, input, {
+							...loadOptions,
+							signal: controller.signal,
+							windowTimeoutMs,
+						});
 				if (!current()) throw superseded();
 				if (askMutationEpoch !== this.askMutationEpoch) return false;
+				if (!next && loadOptions.refreshFailurePolicy === "retain")
+					throw new Error("Canonical window could not be recovered");
 				if (!next || !this.current.index || !this.lastBuildOptions) return false;
 				await this.prepareKatex(next);
+				if (!current()) throw superseded();
+				if (askMutationEpoch !== this.askMutationEpoch) return false;
+				// A delete may arrive while preparation is awaiting. Overlay the host's
+				// latest barriers synchronously, leaving no await between projection and commit.
+				next = loadOptions.finalizeRefreshWindow?.(next) ?? next;
 				if (!current()) throw superseded();
 				if (askMutationEpoch !== this.askMutationEpoch) return false;
 				const view = getView();
@@ -872,15 +1147,7 @@ export class PretextLayoutCoordinator {
 					view.viewportHeight,
 					commitGeneration,
 				);
-				if (
-					this.pendingWindowRefresh !== entry ||
-					controller.signal.aborted ||
-					this.narratorId !== narratorId ||
-					this.generation !== commitGeneration ||
-					this.askMutationEpoch !== askMutationEpoch ||
-					pretextSessionEpoch() !== sessionEpoch
-				)
-					throw superseded();
+				if (!current() || this.askMutationEpoch !== askMutationEpoch) throw superseded();
 				return true;
 			} catch (error) {
 				if (committing) throw error;
@@ -891,7 +1158,17 @@ export class PretextLayoutCoordinator {
 					throw error;
 				}
 				if ((error as { name?: string })?.name === "AbortError") throw error;
-				// A bad boundary/409/temporary failure may recover through ONE canonical tail.
+				if (loadOptions.refreshFailurePolicy === "retain" || loadOptions.refreshWindow) {
+					this.current = {
+						...this.current,
+						status: "ready",
+						error: error instanceof Error ? error : new Error(String(error)),
+					};
+					this.emit();
+					loadOptions.onRefreshError?.(error);
+					throw error;
+				}
+				// Narrator default: a bad boundary/409 may recover through one canonical tail.
 				return false;
 			} finally {
 				unsubscribeSession();
@@ -1054,7 +1331,7 @@ export class PretextLayoutCoordinator {
 	 * work (the cache sweep) by result.
 	 */
 	trimHead(dropCount: number, getView?: () => PrependView): boolean {
-		if (!this.input || !this.lastBuildOptions) return false;
+		if (!this.input || !this.lastBuildOptions || this.input.hasNext) return false;
 		const result = trimLoadedHead(this.input.messages, dropCount);
 		if (result.messages === this.input.messages) return false;
 		this.input = {
@@ -1173,9 +1450,9 @@ export class PretextLayoutCoordinator {
 		// streaming formula. Started before the early return below so a row published
 		// while the initial load is still in flight also triggers it.
 		if (next) this.scheduleKatexForSyncPath([next], getView);
-		// Nothing to lay out yet (initial load in flight). Recording the row is still
-		// correct — the first commit will include it.
-		if (!this.input || !this.lastBuildOptions) {
+		// Nothing to lay out yet (initial load in flight), or viewing a detached
+		// historical slice where live tail output does not belong at the bottom.
+		if (!this.input || !this.lastBuildOptions || this.input.hasNext) {
 			this.current = { ...this.current, streamingMessage: next };
 			this.emit();
 			return true;
@@ -1206,10 +1483,38 @@ export class PretextLayoutCoordinator {
 		this.segmentationCache.clear();
 	}
 
+	/** Suspend transport without retiring the loaded document or its scroll anchor. */
+	setSuspended(suspended: boolean): void {
+		if (this.suspended === suspended) return;
+		this.suspended = suspended;
+		if (!suspended) return;
+		this.cancel();
+		this.current = {
+			...this.current,
+			status: this.input ? "ready" : "idle",
+			loadingOlder: false,
+		};
+		this.emit();
+	}
+
+	setLoadOptions(options: PretextDocumentLoadOptions = {}): void {
+		this.loadOptions = options;
+	}
+
 	cancel(): void {
 		this.advanceGeneration();
-		// Abandon any in-flight tail load so a later same-narrator load() does not
-		// coalesce onto a superseded fetch.
+		this.pendingLoad?.controller.abort();
+		this.olderController?.abort();
+		this.olderController = undefined;
+		this.newerController?.abort();
+		this.newerController = undefined;
+		this.aroundController?.abort();
+		this.aroundController = undefined;
+		this.loadingOlder = false;
+		this.loadingNewer = false;
+		this.pendingOlder = null;
+		this.pendingNewer = null;
+		// A later same-narrator load must not join a superseded transport.
 		this.pendingLoad = null;
 	}
 
@@ -1238,6 +1543,7 @@ export class PretextLayoutCoordinator {
 		this.input = undefined;
 		this.narratorId = undefined;
 		this.loadingOlder = false;
+		this.loadingNewer = false;
 		this.streamingMessage = null;
 		// Dropped with the document: message ids are only unique within one narrator,
 		// so carrying scan progress across a switch could mark another document's body
@@ -1346,7 +1652,7 @@ export class PretextLayoutCoordinator {
 		const view = getView?.();
 		const anchor =
 			view && this.current.index ? captureCoordinatorAnchor(this.current.index, view) : undefined;
-		const generation = this.advanceGeneration();
+		const generation = this.advanceGeneration(true);
 		this.commitLayout(
 			this.input,
 			this.lastBuildOptions,
@@ -1367,10 +1673,10 @@ export class PretextLayoutCoordinator {
 		input: PretextDocumentInput,
 		buildOptions: PretextLayoutBuildOptions,
 	): readonly TreeMessage[] {
+		const liveStreaming = input.hasNext ? null : this.streamingMessage;
 		return projectPendingReasoning(
-			projectStreamingDocument(input.messages, this.streamingMessage),
+			projectStreamingDocument(input.messages, liveStreaming),
 			buildOptions.keepEmptyReasoningLive === true,
-			buildOptions.isSubagent,
 		);
 	}
 
@@ -1409,6 +1715,11 @@ export class PretextLayoutCoordinator {
 		const messages = this.layoutMessages(input, buildOptions);
 		return buildPretextDocumentLayout(messages as unknown as NarratorMsg[], {
 			...buildOptions,
+			// Team mode (the coordinator's own session only) places dividers against the loaded window: events
+			// older than its first message wait for the page that holds them.
+			...(buildOptions.teamConversation
+				? { teamConversation: { ...buildOptions.teamConversation, hasPrev: input.hasPrev } }
+				: {}),
 			segmentationCache: this.segmentationCache,
 			measure: this.measure,
 			// The loaded-message count keeps the revision distinct as the window
@@ -1515,7 +1826,7 @@ export class PretextLayoutCoordinator {
 					view && this.current.index
 						? captureCoordinatorAnchor(this.current.index, view)
 						: undefined;
-				const nextGeneration = this.advanceGeneration();
+				const nextGeneration = this.advanceGeneration(true);
 				this.commitLayout(
 					this.input,
 					this.lastBuildOptions,
@@ -1566,7 +1877,9 @@ export class PretextLayoutCoordinator {
 				semanticManifest: built.manifest,
 				resizeRevision: ++this.resizeRevision,
 				hasPrev: input.hasPrev,
+				hasNext: input.hasNext ?? false,
 				loadingOlder: this.loadingOlder,
+				loadingNewer: this.loadingNewer,
 				lastBuildMs: this.lastBuildMs,
 				// A successful commit clears any retained diagnostic error. loadOlder
 				// deliberately stays "ready" after a failed upward page and keeps its
@@ -1649,7 +1962,9 @@ export class PretextLayoutCoordinator {
 				semanticManifest: built.manifest,
 				resizeRevision: ++this.resizeRevision,
 				hasPrev: input.hasPrev,
+				hasNext: input.hasNext ?? false,
 				loadingOlder: this.loadingOlder,
+				loadingNewer: this.loadingNewer,
 				lastBuildMs: this.lastBuildMs,
 				// Same contract as commitLayout: a successful page clears the retained
 				// error of an earlier failed one.

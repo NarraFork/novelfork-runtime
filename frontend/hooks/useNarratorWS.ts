@@ -5,6 +5,7 @@ import {
 	type SubagentModelInheritance,
 } from "@shared/model-inheritance";
 import type { CatchUpCursor } from "@shared/narrator-catch-up";
+import { isNugPaymentContext } from "@shared/nug-payment";
 import type { TextDocumentStreamUpdate } from "@shared/pretext-layout/text-document";
 import { coerceProgressSnapshot, type ProgressSnapshot } from "@shared/progress-phase";
 import {
@@ -18,7 +19,6 @@ import {
 	normalizeSubagentNestedSummary,
 	type SubagentNestedSummary,
 } from "@shared/subagent-nested";
-import { parseSubagentOutputCount, type SubagentOutputCount } from "@shared/subagent-output-counts";
 import {
 	normalizeSubagentToolInputSummary,
 	type SubagentToolInputSummary,
@@ -245,7 +245,6 @@ function normalizeSubagentActivitySummary(value: unknown): SubagentActivitySumma
 		model: nonEmptyString(record.model),
 		...(reasoningEffort ? { reasoningEffort } : {}),
 		...(fileChanges ? { fileChanges } : {}),
-		...(record.takenOver === true ? { takenOver: true } : {}),
 		...(nested && nested.total > 0 ? { nested } : {}),
 		latestToolCalls,
 	};
@@ -419,6 +418,73 @@ export interface NarratorWarningInfo {
 	diagnostics?: Record<string, unknown>;
 }
 
+export interface NarratorStatusPatch {
+	status: string;
+	statusEpoch?: string;
+	statusRevision?: number;
+	substatus?: string[];
+	turnStartedAt?: string | null;
+	updatedAt?: string;
+	messageCount?: number;
+	errorMessage?: string | null;
+	errorRetryable?: boolean | null;
+	archivedWithNarratorId?: string | null;
+	backgroundWorkActive?: boolean;
+}
+
+/** Whitelist status fields without turning omitted legacy fields into clears. */
+export function coerceNarratorStatusPatch(
+	data: Record<string, unknown>,
+): NarratorStatusPatch | null {
+	if (!Object.hasOwn(data, "status") || typeof data.status !== "string") return null;
+	const patch: NarratorStatusPatch = { status: data.status };
+	if (Object.hasOwn(data, "statusEpoch") && typeof data.statusEpoch === "string") {
+		patch.statusEpoch = data.statusEpoch;
+	}
+	if (
+		Object.hasOwn(data, "statusRevision") &&
+		typeof data.statusRevision === "number" &&
+		Number.isSafeInteger(data.statusRevision) &&
+		data.statusRevision >= 0
+	) {
+		patch.statusRevision = data.statusRevision;
+	}
+	if (
+		Object.hasOwn(data, "substatus") &&
+		Array.isArray(data.substatus) &&
+		data.substatus.every((item) => typeof item === "string")
+	) {
+		patch.substatus = data.substatus;
+	}
+	if (Object.hasOwn(data, "updatedAt") && typeof data.updatedAt === "string") {
+		patch.updatedAt = data.updatedAt;
+	}
+	if (
+		Object.hasOwn(data, "messageCount") &&
+		typeof data.messageCount === "number" &&
+		Number.isSafeInteger(data.messageCount) &&
+		data.messageCount >= 0
+	) {
+		patch.messageCount = data.messageCount;
+	}
+	for (const field of ["turnStartedAt", "errorMessage", "archivedWithNarratorId"] as const) {
+		if (Object.hasOwn(data, field) && isNullableString(data[field])) patch[field] = data[field];
+	}
+	if (
+		Object.hasOwn(data, "errorRetryable") &&
+		(typeof data.errorRetryable === "boolean" || data.errorRetryable === null)
+	) {
+		patch.errorRetryable = data.errorRetryable;
+	}
+	if (
+		Object.hasOwn(data, "backgroundWorkActive") &&
+		typeof data.backgroundWorkActive === "boolean"
+	) {
+		patch.backgroundWorkActive = data.backgroundWorkActive;
+	}
+	return patch;
+}
+
 export interface NarratorWSCallbacks {
 	onMessage?: (data: { message?: TreeMessage; [key: string]: unknown }) => void;
 	onUserMessage?: (data: { message?: TreeMessage; [key: string]: unknown }) => void;
@@ -555,7 +621,12 @@ export interface NarratorWSCallbacks {
 	 * rebuild would re-layout the list several times per second.
 	 */
 	onReflectionProgress?: (data: ReflectionProgressEvent) => void;
-	onStatusChange?: (status: string, turnStartedAt?: string, substatus?: string[]) => void;
+	onStatusChange?: (
+		status: string,
+		turnStartedAt?: string,
+		substatus?: string[],
+		patch?: NarratorStatusPatch,
+	) => void;
 	onSubstatusChange?: (substatus: string[]) => void;
 	onToolStarted?: (
 		toolUseId: string,
@@ -611,12 +682,7 @@ export interface NarratorWSCallbacks {
 	) => void;
 	onToolLongRunning?: (toolUseId: string, elapsed: number, parentToolUseId?: string) => void;
 	onTimeoutUpdated?: (toolUseId: string, timeoutMs: number) => void;
-	onToolOutput?: (
-		toolUseId: string,
-		output: string,
-		parentToolUseId?: string,
-		meta?: { subagentOutputCount?: SubagentOutputCount },
-	) => void;
+	onToolOutput?: (toolUseId: string, output: string, parentToolUseId?: string) => void;
 	/**
 	 * A determinate "N of M done" measurement from a running tool (TransferFile),
 	 * rendered as an actual progress bar rather than parsed out of its text output.
@@ -717,6 +783,7 @@ export interface NarratorWSCallbacks {
 	onMetering?: (unit: string, unitPlural: string, usage: number) => void;
 	onQuotaBalance?: (quotaBalance: string | null, detailedQuotaBalance?: string | null) => void;
 	onPaymentRequired?: (info: {
+		paymentContext?: string;
 		providerId?: string;
 		providerPrefix?: string;
 		balance?: number;
@@ -821,25 +888,11 @@ export interface NarratorWSCallbacks {
 		reasoningEffort?: string,
 		modelInheritance?: SubagentModelInheritance,
 	) => void;
-	onSubagentSuspended?: (subagentNarratorId: string, toolUseId: string) => void;
 	onSubagentStatusChanged?: (
 		subagentNarratorId: string,
 		status: string,
 		substatus?: string[],
 	) => void;
-	/**
-	 * The user took over (or released) a subagent, so the parent's waiting CARD is
-	 * blocked on a person. Separate from `onSubagentStatusChanged`, which serves the
-	 * panel's status chip and is excluded from the message subscription.
-	 *
-	 * `toolUseId` is best-effort; without it the consumer matches the card by
-	 * `subagentNarratorId`.
-	 */
-	onSubagentTakeoverChanged?: (info: {
-		subagentNarratorId: string;
-		toolUseId?: string;
-		takenOver: boolean;
-	}) => void;
 	/**
 	 * The helpers a first-level subagent launched changed (ACL root's page only). Replaces
 	 * the card's nested rows; `toolUseId` names the card, best-effort.
@@ -850,13 +903,26 @@ export interface NarratorWSCallbacks {
 		nested: SubagentNestedSummary;
 	}) => void;
 	onSubagentWarning?: (subagentNarratorId: string, info: NarratorWarningInfo) => void;
-	onSubagentConclusionUpdated?: (
+	onSubagentModelUnavailableWaiting?: (
 		subagentNarratorId: string,
-		toolUseId: string,
-		output: string,
-		hasError: boolean,
-		completedAt?: string | number,
-		durationMs?: number,
+		info: {
+			message: string;
+			model: string;
+			nugModelId?: string;
+			waitKind?: "credentials" | "quota" | "capacity" | "rate_limit";
+			quotaProvider?: "kimi" | "opencode";
+			quotaBucket?: string;
+			resumeAt?: number;
+		},
+	) => void;
+	onSubagentModelUnavailableRecovered?: (
+		subagentNarratorId: string,
+		info: {
+			model: string;
+			nugModelId?: string;
+			waitKind?: "credentials" | "quota" | "capacity" | "rate_limit";
+			quotaProvider?: "kimi" | "opencode";
+		},
 	) => void;
 	onBackgroundTaskCompleted?: (
 		taskNarratorId: string,
@@ -894,7 +960,6 @@ export interface NarratorWSCallbacks {
 		parentToolUseId?: string;
 	}) => void;
 	onStreamingSnapshot?: (snapshot: {
-		subagentOutputCounts?: SubagentOutputCount[];
 		model?: string;
 		provider?: string;
 		streamingBlocks: Array<
@@ -955,6 +1020,8 @@ export interface NarratorWSCallbacks {
 		}>;
 	}) => void;
 	onBrowserSessionCount?: (count: number) => void;
+	/** Open draw.io canvases for this narrator (toolbar badge). */
+	onDrawioSessionCount?: (count: number) => void;
 	onBrowserSessionVisualChange?: (sessionId: string) => void;
 	/** A reasoning-only dead turn was discarded — drop any live streaming blocks. */
 	onStreamingReset?: (parentToolUseId?: string) => void;
@@ -977,12 +1044,19 @@ export function useNarratorWS(
 	options?: {
 		kind?: NarratorSubscriptionKind;
 		excludeTypes?: readonly string[];
+		/** Retire old listeners when a session/provider changes within the same narrator. */
+		callbackScope?: string;
 	},
 ) {
-	const callbacksOwnerRef = useRef({ narratorId, generation: 0, callbacks });
-	if (callbacksOwnerRef.current.narratorId !== narratorId) {
+	const callbackScope = options?.callbackScope;
+	const callbacksOwnerRef = useRef({ narratorId, callbackScope, generation: 0, callbacks });
+	if (
+		callbacksOwnerRef.current.narratorId !== narratorId ||
+		callbacksOwnerRef.current.callbackScope !== callbackScope
+	) {
 		callbacksOwnerRef.current = {
 			narratorId,
+			callbackScope,
 			generation: callbacksOwnerRef.current.generation + 1,
 			callbacks,
 		};
@@ -1039,10 +1113,11 @@ export function useNarratorWS(
 				...(options?.excludeTypes ? { excludeTypes: options.excludeTypes } : {}),
 			},
 			(data) => {
-				// A narrator can change during render before React runs the previous effect cleanup.
+				// A narrator/session/provider can change before the previous effect cleanup.
 				// Drop that old listener immediately instead of letting it read the new callbacks.
 				if (
 					callbacksOwnerRef.current.narratorId !== subscribedId ||
+					callbacksOwnerRef.current.callbackScope !== callbackScope ||
 					callbacksOwnerRef.current.generation !== callbackOwner.generation
 				)
 					return;
@@ -1242,15 +1317,22 @@ export function useNarratorWS(
 						break;
 					}
 					case "status_change":
-						callbackOwner.callbacks.onStatusChange?.(
-							data.status as string,
-							data.turnStartedAt as string | undefined,
-							data.substatus as string[] | undefined,
-						);
+					case "substatus_change": {
+						const patch = coerceNarratorStatusPatch(data);
+						if (patch) {
+							callbackOwner.callbacks.onStatusChange?.(
+								patch.status,
+								patch.turnStartedAt ?? undefined,
+								patch.substatus,
+								patch,
+							);
+						} else if (data.type === "substatus_change") {
+							// Older producers send only the label array. Versioned frames
+							// carry the complete committed patch and use the status path.
+							callbackOwner.callbacks.onSubstatusChange?.(data.substatus as string[]);
+						}
 						break;
-					case "substatus_change":
-						callbackOwner.callbacks.onSubstatusChange?.(data.substatus as string[]);
-						break;
+					}
 					case "tool_started":
 						callbackOwner.callbacks.onToolStarted?.(
 							data.toolUseId as string,
@@ -1320,17 +1402,12 @@ export function useNarratorWS(
 						);
 						break;
 					case "tool_output": {
-						const count = parseSubagentOutputCount(data.subagentOutputCount);
-						if (
-							data.subagentOutputCount !== undefined &&
-							(!count || count.toolUseId !== data.toolUseId)
-						)
-							break;
+						// A retired child-progress frame is not output from the launch tool.
+						if (data.subagentOutputCount !== undefined) break;
 						callbackOwner.callbacks.onToolOutput?.(
 							data.toolUseId as string,
 							data.output as string,
 							data.parentToolUseId as string | undefined,
-							count ? { subagentOutputCount: count } : undefined,
 						);
 						break;
 					}
@@ -1540,6 +1617,9 @@ export function useNarratorWS(
 						// parent page open its own recharge dialog.
 						if (data.isSubagent) break;
 						callbackOwner.callbacks.onPaymentRequired?.({
+							...(isNugPaymentContext(data.paymentContext)
+								? { paymentContext: data.paymentContext }
+								: {}),
 							providerId: data.providerId as string | undefined,
 							providerPrefix: data.providerPrefix as string | undefined,
 							balance: data.balance as number | undefined,
@@ -1755,25 +1835,12 @@ export function useNarratorWS(
 							isSubagentModelInheritance(data.modelInheritance) ? data.modelInheritance : undefined,
 						);
 						break;
-					case "subagent_suspended":
-						callbackOwner.callbacks.onSubagentSuspended?.(
-							data.subagentNarratorId as string,
-							data.toolUseId as string,
-						);
-						break;
 					case "subagent_status_changed":
 						callbackOwner.callbacks.onSubagentStatusChanged?.(
 							data.subagentNarratorId as string,
 							data.status as string,
 							data.substatus as string[] | undefined,
 						);
-						break;
-					case "subagent_takeover_changed":
-						callbackOwner.callbacks.onSubagentTakeoverChanged?.({
-							subagentNarratorId: data.subagentNarratorId as string,
-							toolUseId: data.toolUseId as string | undefined,
-							takenOver: data.takenOver === true,
-						});
 						break;
 					case "subagent_nested_changed": {
 						const nested = normalizeSubagentNestedSummary(data.nested);
@@ -1795,14 +1862,39 @@ export function useNarratorWS(
 							delayMs: data.delayMs as number | undefined,
 						});
 						break;
-					case "subagent_conclusion_updated":
-						callbackOwner.callbacks.onSubagentConclusionUpdated?.(
+					case "subagent_model_unavailable_waiting":
+						callbackOwner.callbacks.onSubagentModelUnavailableWaiting?.(
 							data.subagentNarratorId as string,
-							data.toolUseId as string,
-							data.output as string,
-							data.hasError as boolean,
-							data.completedAt as string | number | undefined,
-							data.durationMs as number | undefined,
+							{
+								message: data.message as string,
+								model: data.model as string,
+								nugModelId: data.nugModelId as string | undefined,
+								waitKind: data.waitKind as
+									| "credentials"
+									| "quota"
+									| "capacity"
+									| "rate_limit"
+									| undefined,
+								quotaProvider: data.quotaProvider as "kimi" | "opencode" | undefined,
+								quotaBucket: data.quotaBucket as string | undefined,
+								resumeAt: data.resumeAt as number | undefined,
+							},
+						);
+						break;
+					case "subagent_model_unavailable_recovered":
+						callbackOwner.callbacks.onSubagentModelUnavailableRecovered?.(
+							data.subagentNarratorId as string,
+							{
+								model: data.model as string,
+								nugModelId: data.nugModelId as string | undefined,
+								waitKind: data.waitKind as
+									| "credentials"
+									| "quota"
+									| "capacity"
+									| "rate_limit"
+									| undefined,
+								quotaProvider: data.quotaProvider as "kimi" | "opencode" | undefined,
+							},
 						);
 						break;
 					case "background_task_completed":
@@ -1865,14 +1957,6 @@ export function useNarratorWS(
 						break;
 					case "streaming_snapshot":
 						callbackOwner.callbacks.onStreamingSnapshot?.({
-							...(Array.isArray(data.subagentOutputCounts)
-								? {
-										subagentOutputCounts: data.subagentOutputCounts.flatMap((value) => {
-											const count = parseSubagentOutputCount(value);
-											return count ? [count] : [];
-										}),
-									}
-								: {}),
 							model: nonEmptyString(data.model) ?? undefined,
 							provider: nonEmptyString(data.provider) ?? undefined,
 							streamingBlocks: (data.streamingBlocks ?? []) as Array<
@@ -1949,6 +2033,9 @@ export function useNarratorWS(
 							(data.activeBrowserSessions as number) ?? 0,
 						);
 						break;
+					case "drawio_session_count":
+						callbackOwner.callbacks.onDrawioSessionCount?.((data.count as number) ?? 0);
+						break;
 					case "browser_session_visual_change":
 						callbackOwner.callbacks.onBrowserSessionVisualChange?.(data.sessionId as string);
 						break;
@@ -1978,7 +2065,7 @@ export function useNarratorWS(
 			narratorWSManager.leavePresence(subscribedId, subHandle._id);
 			narratorWSManager.unsubscribe(subHandle);
 		};
-	}, [narratorId, options?.excludeTypes, subscriptionKind]);
+	}, [narratorId, options?.excludeTypes, subscriptionKind, callbackScope]);
 
 	const sendPermissionDecision = useCallback(
 		(
@@ -2062,6 +2149,10 @@ export interface NarratorListWSEvent {
 		| "awaitedQuestion";
 	status?: string;
 	substatus?: string[];
+	/** Authoritative state reconciliation, not a new completion notification intent. */
+	stateOnly?: boolean;
+	/** A late completion intent; never apply it to cached state or the favicon. */
+	notificationOnly?: boolean;
 	/** Execution generation for the current/last turn — used to dedup notifications per turn. */
 	turnStartedAt?: string;
 	/**
@@ -2150,12 +2241,18 @@ export function useNarratorsListWS(
 			},
 			(data) => {
 				const nId = data.narratorId as string | undefined;
-				if (data.type === "status_change") {
+				if (
+					data.type === "status_change" ||
+					(data.type === "substatus_change" && typeof data.status === "string")
+				) {
 					if (nId)
 						onUpdateRef.current(nId, {
 							type: "status",
 							status: data.status as string,
 							substatus: data.substatus as string[] | undefined,
+							...(data.type === "substatus_change" ? { stateOnly: true } : {}),
+							turnStartedAt:
+								typeof data.turnStartedAt === "string" ? data.turnStartedAt : undefined,
 							...(data.backgroundWorkActive === true ? { backgroundWorkActive: true } : {}),
 						});
 				} else if (data.type === "substatus_change") {

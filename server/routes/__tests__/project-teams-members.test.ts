@@ -5,18 +5,20 @@
  *    route lists both with their roles; access is granted and revoked through the ordinary
  *    narrator sharing routes;
  *  - any member approves, denies or answers a call anywhere in the tree, and the team records who
- *    (a team event, the approvals drawer's recent decisions, the activity log);
+ *    (a team event, shown in the activity log);
  *  - an onlooker or a stranger cannot approve or answer (the existing 403/404);
  *  - revoking access takes effect at once: for the next approval, for an approval already in
  *    flight, and for open WebSocket subscriptions of the coordinator and its subagents;
  *  - a call waiting in the tree notifies the team's members, not its onlookers.
  */
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { AppError } from "../../lib/errors";
+import { initTeamRepo } from "../../services/teams/__tests__/team-repo.fixture";
 
 const previousHome = process.env.NARRAFORK_HOME;
 const testHome = mkdtempSync(join(tmpdir(), "narrafork-team-members-"));
@@ -34,6 +36,7 @@ const {
 	narrators,
 	narratorToolCalls,
 	projects,
+	projectTeams,
 	teamWorkEvents,
 	userRecentTabs,
 	userRecentTabsMeta,
@@ -205,7 +208,7 @@ async function personEvents() {
 }
 
 beforeAll(async () => {
-	mkdirSync(repo, { recursive: true });
+	initTeamRepo(repo);
 	const now = new Date().toISOString();
 	for (const id of [OWNER, MEMBER, GRANTED, READER, OUTSIDER])
 		await db
@@ -333,8 +336,20 @@ describe("who decided", () => {
 				})
 			).status,
 		).toBe(200);
+		// A member who only reads the project decides the workers' calls (above, and over the
+		// WebSocket below) but not the coordinator's own: deciding resumes the coordinator, which
+		// needs project write (`coordinator-drive-access.ts`).
+		const refused = await call(GRANTED, `/narrators/permissions/${edit.id}/deny`, {
+			method: "POST",
+			body: {},
+		});
+		expect([refused.status, refused.body.code]).toEqual([
+			403,
+			"TEAM_COORDINATOR_PROJECT_WRITE_REQUIRED",
+		]);
+		expect(edit.decisions).toEqual([]);
 		expect(
-			(await call(GRANTED, `/narrators/permissions/${edit.id}/deny`, { method: "POST", body: {} }))
+			(await call(MEMBER, `/narrators/permissions/${edit.id}/deny`, { method: "POST", body: {} }))
 				.status,
 		).toBe(200);
 		expect(
@@ -360,7 +375,7 @@ describe("who decided", () => {
 		});
 		expect(byRequest.get(edit.id)).toMatchObject({
 			kind: "approval.denied",
-			actorId: GRANTED,
+			actorId: MEMBER,
 			detail: { narratorId: teamId, depth: 0, tool: "Edit" },
 		});
 		expect(byRequest.get(question.id)).toMatchObject({
@@ -369,23 +384,10 @@ describe("who decided", () => {
 			detail: { tool: "AskUserQuestion", approvalKind: "question" },
 		});
 
-		// The approvals drawer: the latest decisions, newest first, with names.
+		// The team page has no separate list of recent decisions: the activity says who decided.
 		const approvals = await call(MEMBER, teamPath("approvals"));
 		expect(approvals.status).toBe(200);
-		expect(
-			approvals.body.recent
-				.slice(0, 3)
-				.map((d: { kind: string; actorName: string; toolName: string; agentTitle: string }) => [
-					d.kind,
-					d.actorName,
-					d.toolName,
-				]),
-		).toEqual([
-			["question.answered", `${OWNER}-name`, "AskUserQuestion"],
-			["approval.denied", `${GRANTED}-name`, "Edit"],
-			["approval.allowed", `${MEMBER}-name`, "Bash"],
-		]);
-		expect(approvals.body.recent[2]).toMatchObject({ agentId: workerId, agentTitle: "worker one" });
+		expect("recent" in approvals.body).toBe(false);
 		// The activity log has them too, with the person.
 		const activity = await call(READER, teamPath("events"));
 		const decided = activity.body.events.filter((event: { kind: string }) =>
@@ -393,7 +395,7 @@ describe("who decided", () => {
 		);
 		expect(decided.map((event: { actorName: string }) => event.actorName)).toEqual([
 			`${OWNER}-name`,
-			`${GRANTED}-name`,
+			`${MEMBER}-name`,
 			`${MEMBER}-name`,
 		]);
 	});
@@ -739,7 +741,7 @@ describe("asynchronous questions (M1)", () => {
 			detail: { depth: 0 },
 		});
 		expect(of(ignored, "question.ignored")).toMatchObject({ actorId: OWNER });
-		const recent = (await call(MEMBER, teamPath("approvals"))).body.recent.map(
+		const recent = (await call(MEMBER, teamPath("events"))).body.events.map(
 			(d: { kind: string }) => d.kind,
 		);
 		for (const kind of [
@@ -1275,9 +1277,19 @@ describe("plan decisions and answering later (M1)", () => {
 				).status,
 			).toBe(200);
 			const approved = await pendingCall(teamId, "ExitPlanMode", { plan: "y" });
+			// The coordinator's own plan: a member who only reads the project is refused.
+			const readOnly = await call(GRANTED, `/narrators/permissions/${approved.id}/plan`, {
+				method: "POST",
+				body: planBody("draft"),
+			});
+			expect([readOnly.status, readOnly.body.code]).toEqual([
+				403,
+				"TEAM_COORDINATOR_PROJECT_WRITE_REQUIRED",
+			]);
+			expect(decide).toHaveBeenCalledTimes(1);
 			expect(
 				(
-					await call(GRANTED, `/narrators/permissions/${approved.id}/plan`, {
+					await call(MEMBER, `/narrators/permissions/${approved.id}/plan`, {
 						method: "POST",
 						body: planBody("draft"),
 					})
@@ -1304,7 +1316,7 @@ describe("plan decisions and answering later (M1)", () => {
 				actorId: MEMBER,
 				detail: { tool: "ExitPlanMode", approvalKind: "plan" },
 			});
-			expect(of(approved.id)).toMatchObject({ kind: "approval.allowed", actorId: GRANTED });
+			expect(of(approved.id)).toMatchObject({ kind: "approval.allowed", actorId: MEMBER });
 			expect(of(asked.id)).toMatchObject({ kind: "question.deferred", actorId: MEMBER });
 		} finally {
 			decide.mockRestore();
@@ -1490,6 +1502,111 @@ describe("asking the AI to answer (M1)", () => {
 	});
 });
 
+describe("plan reflection started by a member (M1)", () => {
+	/** A waiting plan whose review blocks until released with the given verdict. */
+	async function waitingPlan() {
+		const plan = await pendingCall(workerId, "ExitPlanMode", { plan: "Ship it in two steps." });
+		const entry = pendingPermissions.get(plan.id);
+		if (!entry) throw new Error("Expected the pending plan");
+		let release: (() => void) | undefined;
+		const reviewing = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		entry.planReflection = async (input) => {
+			await reviewing;
+			return { decision: { action: "confirm" }, input };
+		};
+		const settled = async () => {
+			release?.();
+			for (let i = 0; i < 200 && pendingPermissions.get(plan.id)?.planReflectionRunning; i++)
+				await new Promise((resolve) => setTimeout(resolve, 5));
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		};
+		return { ...plan, settled };
+	}
+
+	test("a verdict landing after the member's access was revoked is dropped", async () => {
+		const plan = await waitingPlan();
+		try {
+			const started = await call(GRANTED, `/narrators/permissions/${plan.id}/reflect-plan`, {
+				method: "POST",
+			});
+			expect(started.status).toBe(200);
+			// Revoked while the review runs: the route's gate passed minutes before the verdict.
+			db.delete(aclGrants).where(eq(aclGrants.id, grantId)).run();
+			await plan.settled();
+			expect(plan.decisions).toEqual([]);
+			expect(pendingPermissions.has(plan.id)).toBe(true);
+		} finally {
+			pendingPermissions.delete(plan.id);
+			grantId = await grantWrite(GRANTED);
+		}
+	});
+
+	test("a member who keeps access gets the verdict applied", async () => {
+		const plan = await waitingPlan();
+		try {
+			const started = await call(MEMBER, `/narrators/permissions/${plan.id}/reflect-plan`, {
+				method: "POST",
+			});
+			expect(started.status).toBe(200);
+			await plan.settled();
+			expect(plan.decisions).toEqual(["allow"]);
+		} finally {
+			pendingPermissions.delete(plan.id);
+		}
+	});
+});
+
+describe("plan reflection on the coordinator's own plan", () => {
+	/** GRANTED's project grant: read (the fixture) or write, for one test. */
+	const setGrantedProject = (capability: "read" | "write") =>
+		db
+			.update(aclGrants)
+			.set({ capability })
+			.where(
+				and(
+					eq(aclGrants.scopeType, "project"),
+					eq(aclGrants.scopeId, projectId),
+					eq(aclGrants.principalId, GRANTED),
+				),
+			)
+			.run();
+
+	test("a verdict landing after the person lost project write is dropped", async () => {
+		const plan = await pendingCall(teamId, "ExitPlanMode", { plan: "Merge both items." });
+		const entry = pendingPermissions.get(plan.id);
+		if (!entry) throw new Error("Expected the pending plan");
+		let release: (() => void) | undefined;
+		const reviewing = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		entry.planReflection = async (input) => {
+			await reviewing;
+			return { decision: { action: "confirm" }, input };
+		};
+		setGrantedProject("write");
+		try {
+			const started = await call(GRANTED, `/narrators/permissions/${plan.id}/reflect-plan`, {
+				method: "POST",
+			});
+			expect(started.status).toBe(200);
+			// Down to project read while the review runs; the coordinator write grant stays, so
+			// only the project re-check can stop the verdict from resuming the coordinator.
+			setGrantedProject("read");
+			release?.();
+			for (let i = 0; i < 200 && pendingPermissions.get(plan.id)?.planReflectionRunning; i++)
+				await new Promise((resolve) => setTimeout(resolve, 5));
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			expect(plan.decisions).toEqual([]);
+			expect(pendingPermissions.has(plan.id)).toBe(true);
+		} finally {
+			setGrantedProject("read");
+			pendingPermissions.delete(plan.id);
+		}
+	});
+});
+
 describe("project visibility changes reach team tab holders (M1)", () => {
 	test("the people with a team session of the project open are told; nobody else", async () => {
 		const narratorWs = await import("../../websocket/narrator-ws");
@@ -1565,6 +1682,99 @@ describe("project visibility changes reach team tab holders (M1)", () => {
 		} finally {
 			sent.mockRestore();
 			await setProjectVisibility(projectId, "private", { userId: OWNER, isAdmin: false });
+		}
+	});
+});
+
+describe("changing the team's base (project write)", () => {
+	const teamRoute = () => `/projects/${projectId}/teams/${teamId}`;
+	const stored = async () => (await call(OWNER, teamRoute())).body;
+
+	test("a new base needs project write; the brief, a restated base and archiving do not", async () => {
+		const branched = spawnSync("git", ["branch", "-f", "dev", "main"], {
+			cwd: repo,
+			encoding: "utf8",
+		});
+		expect(branched.status).toBe(0);
+		const before = await stored();
+		expect(before.baseBranch).toBe("main");
+		try {
+			// A member who only reads the project keeps editing the brief and restating the base.
+			const brief = await call(GRANTED, teamRoute(), {
+				method: "PATCH",
+				body: { brief: "Granted rules" },
+			});
+			expect(brief.status).toBe(200);
+			expect(brief.body.brief).toBe("Granted rules");
+			expect(
+				(
+					await call(GRANTED, teamRoute(), {
+						method: "PATCH",
+						body: { baseBranch: "main", brief: "Restated" },
+					})
+				).status,
+			).toBe(200);
+			// …but not moving the base: refused before anything is written (the brief included).
+			for (const body of [{ baseBranch: "dev" }, { baseBranch: "dev", brief: "Not written" }]) {
+				const refused = await call(GRANTED, teamRoute(), { method: "PATCH", body });
+				expect([refused.status, refused.body.code]).toEqual([
+					403,
+					"TEAM_COORDINATOR_PROJECT_WRITE_REQUIRED",
+				]);
+			}
+			expect(await stored()).toMatchObject({ baseBranch: "main", brief: "Restated" });
+			// An onlooker and a stranger keep the team's own answers.
+			expect(
+				(await call(READER, teamRoute(), { method: "PATCH", body: { baseBranch: "dev" } })).status,
+			).toBe(403);
+			expect(
+				(await call(OUTSIDER, teamRoute(), { method: "PATCH", body: { baseBranch: "dev" } }))
+					.status,
+			).toBe(404);
+			// A project writer moves it, and back.
+			for (const baseBranch of ["dev", "main"]) {
+				const moved = await call(MEMBER, teamRoute(), { method: "PATCH", body: { baseBranch } });
+				expect(moved.status).toBe(200);
+				expect(moved.body.baseBranch).toBe(baseBranch);
+			}
+			// Archiving and unarchiving keep the coordinator grant alone.
+			const archived = await call(GRANTED, `${teamRoute()}/archive`, { method: "POST" });
+			expect([archived.status, archived.body.status]).toEqual([200, "archived"]);
+			const back = await call(GRANTED, `${teamRoute()}/unarchive`, { method: "POST" });
+			expect([back.status, back.body.status]).toEqual([200, "active"]);
+		} finally {
+			await call(OWNER, teamRoute(), {
+				method: "PATCH",
+				body: { baseBranch: "main", brief: before.brief ?? "" },
+			});
+		}
+	});
+
+	test("restating the base never overwrites a concurrent change of it", async () => {
+		const original = db.transaction.bind(db);
+		let raced = false;
+		// Another writer moves the base after this request read the team, before it writes.
+		const racing = spyOn(db, "transaction").mockImplementation(((fn: never) => {
+			if (!raced) {
+				raced = true;
+				db.update(projectTeams)
+					.set({ baseBranch: "dev" })
+					.where(eq(projectTeams.narratorId, teamId))
+					.run();
+			}
+			return original(fn);
+		}) as never);
+		try {
+			const restated = await call(GRANTED, teamRoute(), {
+				method: "PATCH",
+				body: { baseBranch: "main", brief: "Restated again" },
+			});
+			expect(restated.status).toBe(200);
+			expect(raced).toBe(true);
+			expect(await stored()).toMatchObject({ baseBranch: "dev", brief: "Restated again" });
+		} finally {
+			racing.mockRestore();
+			await call(OWNER, teamRoute(), { method: "PATCH", body: { baseBranch: "main" } });
 		}
 	});
 });

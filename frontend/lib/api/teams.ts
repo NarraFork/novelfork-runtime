@@ -1,14 +1,22 @@
+import { PROJECT_TEAM_CARDS_LIMIT, type TeamCard } from "@shared/project-overview";
 import type {
 	TeamActivityPage,
 	TeamApprovalsResponse,
+	TeamBaseBranchesResponse,
 	TeamBoardColumn,
 	TeamBoardColumnPage,
 	TeamDetail,
 	TeamListResponse,
 	TeamMembersResponse,
 	TeamPageSummary,
+	TeamPathLocksResponse,
 	TeamRunningResponse,
+	TeamSettingsPatch,
+	TeamWorkFileDiff,
+	TeamWorkItemDetail,
+	TeamWorkStatsResponse,
 } from "@shared/project-teams";
+import { TEAM_CONVERSATION_EVENT_KINDS } from "@shared/project-teams";
 import { request } from "./client";
 
 const teamBase = (projectId: string, teamId: string) =>
@@ -28,6 +36,15 @@ export interface CreateTeamPayload {
 	brief?: string;
 }
 
+/** Turn an existing session into a team's coordinator; its audiences stay as they are. */
+export interface UpgradeToTeamPayload {
+	fromNarratorId: string;
+	/** Omitted keeps the session's title. */
+	name?: string;
+	baseBranch?: string;
+	brief?: string;
+}
+
 /** Project teams (docs/PROJECT_TEAMS-PLAN.md P1) and the team page's reads (P4). */
 export const teamsApi = {
 	listProjectTeams: (
@@ -41,10 +58,36 @@ export const teamsApi = {
 				limit: options.limit,
 			})}`,
 		),
+	/** The project page's team cards (R2): at most 24 teams a page, each with its numbers. */
+	listProjectTeamCards: (projectId: string, options: { cursor?: string } = {}) =>
+		request<{ teams: TeamCard[]; nextCursor: string | null }>(
+			`/projects/${encodeURIComponent(projectId)}/teams${query({
+				status: "active",
+				counts: "true",
+				cursor: options.cursor,
+				limit: PROJECT_TEAM_CARDS_LIMIT,
+			})}`,
+		),
+	/** P3a: the project repository's branches for a new team's base picker (project read). */
+	getTeamBaseBranches: (projectId: string, signal?: AbortSignal) =>
+		request<TeamBaseBranchesResponse>(`/projects/${encodeURIComponent(projectId)}/teams/branches`, {
+			signal,
+		}),
 	createProjectTeam: (projectId: string, payload: CreateTeamPayload) =>
 		request<TeamDetail>(`/projects/${encodeURIComponent(projectId)}/teams`, {
 			method: "POST",
 			body: JSON.stringify(payload),
+		}),
+	upgradeSessionToTeam: (projectId: string, payload: UpgradeToTeamPayload) =>
+		request<TeamDetail>(`/projects/${encodeURIComponent(projectId)}/teams`, {
+			method: "POST",
+			body: JSON.stringify(payload),
+		}),
+	/** Disband the team and keep its coordinator as an ordinary session. */
+	disbandTeam: (projectId: string, teamId: string) =>
+		request<{ narratorId: string }>(`${teamBase(projectId, teamId)}/disband`, {
+			method: "POST",
+			body: "{}",
 		}),
 	getProjectTeam: (projectId: string, teamId: string) =>
 		request<TeamDetail>(teamBase(projectId, teamId)),
@@ -55,12 +98,30 @@ export const teamsApi = {
 		teamId: string,
 		column: TeamBoardColumn,
 		cursor?: string,
+		/** `ready` of `review` only: the items to accept (等你处理). */
+		state?: "ready",
 	) =>
 		request<TeamBoardColumnPage>(
-			`${teamBase(projectId, teamId)}/board${query({ column, cursor })}`,
+			`${teamBase(projectId, teamId)}/board${query({ column, cursor, state })}`,
 		),
 	getTeamActivity: (projectId: string, teamId: string, cursor?: string) =>
 		request<TeamActivityPage>(`${teamBase(projectId, teamId)}/events${query({ cursor })}`),
+	/**
+	 * The coordinator conversation's dividers (team mode): the fixed divider kinds since the
+	 * oldest loaded message, newest first, with each detail cut to what a divider reads.
+	 */
+	getTeamConversationEvents: (
+		projectId: string,
+		teamId: string,
+		options: { since?: string; cursor?: string },
+	) =>
+		request<TeamActivityPage>(
+			`${teamBase(projectId, teamId)}/events${query({
+				kinds: TEAM_CONVERSATION_EVENT_KINDS.join(","),
+				since: options.since,
+				cursor: options.cursor,
+			})}`,
+		),
 	getTeamApprovals: (projectId: string, teamId: string) =>
 		request<TeamApprovalsResponse>(`${teamBase(projectId, teamId)}/approvals`),
 	/** The team's people: members and onlookers, with when each last spoke (M1). */
@@ -69,4 +130,41 @@ export const teamsApi = {
 	/** The tree's running sessions now, for "pause all" (members only, at most 500). */
 	getTeamRunning: (projectId: string, teamId: string) =>
 		request<TeamRunningResponse>(`${teamBase(projectId, teamId)}/running`),
+	/** Change the team's base branch or brief (members). */
+	updateProjectTeam: (
+		projectId: string,
+		teamId: string,
+		patch: { baseBranch?: string; brief?: string; settings?: TeamSettingsPatch },
+	) =>
+		request<TeamDetail>(teamBase(projectId, teamId), {
+			method: "PATCH",
+			body: JSON.stringify(patch),
+		}),
+	/** Archive the team (its coordinator): kept read-only with every record. */
+	archiveProjectTeam: (projectId: string, teamId: string) =>
+		request<TeamDetail>(`${teamBase(projectId, teamId)}/archive`, { method: "POST", body: "{}" }),
+	/** Lines added / removed and files changed of up to 50 work items. */
+	getTeamWorkStats: (projectId: string, teamId: string, ids: readonly string[]) =>
+		request<TeamWorkStatsResponse>(
+			`${teamBase(projectId, teamId)}/work-stats${query({ ids: ids.join(",") })}`,
+		),
+	/** The work item drawer (no diff text). */
+	getTeamWorkItem: (projectId: string, teamId: string, itemId: string) =>
+		request<TeamWorkItemDetail>(
+			`${teamBase(projectId, teamId)}/work/${encodeURIComponent(itemId)}`,
+		),
+	/** One changed file's diff, capped; read when the drawer opens that file. */
+	getTeamWorkDiff: (projectId: string, teamId: string, itemId: string, path: string) =>
+		request<TeamWorkFileDiff>(
+			`${teamBase(projectId, teamId)}/work/${encodeURIComponent(itemId)}/diff${query({ path })}`,
+		),
+	/** Q4: the project's exclusive paths and their holders (project read). */
+	getPathLocks: (projectId: string) =>
+		request<TeamPathLocksResponse>(`/projects/${encodeURIComponent(projectId)}/path-locks`),
+	/** Q4: a project manager releases one exclusive path's holder. */
+	releasePathLock: (projectId: string, pattern: string) =>
+		request<{ released: boolean; pattern: string }>(
+			`/projects/${encodeURIComponent(projectId)}/path-locks/release`,
+			{ method: "POST", body: JSON.stringify({ pattern }) },
+		),
 };

@@ -27,10 +27,11 @@ import { getHome, IS_WINDOWS } from "../../platform";
 import { normalizeRealpathResult, pathsEqualForOS } from "../../platform-path";
 import { resolveRgPath } from "../../ripgrep";
 import { loadSettings } from "../../settings";
+import { windowsSpawnEnvironment } from "../../win-env";
 import { clearInheritableHandlesBeforeSpawn } from "../../win-handle-guard";
 import { WorkerHandle } from "../../worker-runtime/lifecycle";
 import { type PoolWorker, WorkerPool, type WorkerTaskContext } from "../../worker-runtime/pool";
-import { buildMinimalEnv, detectShell, killTree } from "../shell";
+import { buildMinimalEnv, detectShell, killTree, type ShellInfo } from "../shell";
 import type {
 	DevicePlatform,
 	DirEntry,
@@ -426,6 +427,86 @@ async function drainBytesWithLimit(
 	return { bytes, truncated };
 }
 
+/** PowerShell's arguments: a fresh environment loads the profile, like a login shell. */
+function powershellArgs(command: string, freshEnv: boolean): string[] {
+	return freshEnv
+		? ["-NonInteractive", "-Command", command]
+		: ["-NoProfile", "-NonInteractive", "-Command", command];
+}
+
+/**
+ * The argv `execCommand` runs `command` with, for a session of the local executor;
+ * null for cmd.exe, whose command line Node passes verbatim (`/d /s /c "<command>"`)
+ * and the executor would quote argument by argument, so it would not be the same
+ * command line.
+ */
+export function executorShellArgv(
+	shell: Pick<ShellInfo, "path" | "type" | "loginWrap">,
+	command: string,
+	freshEnv: boolean,
+): string[] | null {
+	if (shell.loginWrap) return [shell.path, "--login", "-c", command];
+	if (shell.type === "powershell") return [shell.path, ...powershellArgs(command, freshEnv)];
+	if (shell.type === "cmd") return null;
+	return freshEnv ? [shell.path, "-l", "-c", command] : [shell.path, "-c", command];
+}
+
+/**
+ * Start a background command in a session of the local executor, running `argv`
+ * (the shell exactly as this process would run it) with the whole environment.
+ * Null when the executor cannot take it now, or definitely refused it (its binding
+ * is then undone): the caller runs the command its own way. A start whose outcome
+ * is unknown is not retried another way, since the command may be running.
+ */
+async function startLocalBackgroundSession(
+	params: ExecParams,
+	background: NonNullable<ExecParams["backgroundSession"]>,
+	env: Record<string, string | undefined>,
+	argv: string[],
+): Promise<ExecHandle | null> {
+	const [
+		{ localExecutorEndpointWithin },
+		{ SESSION_DURABLE_FEATURE, SESSION_EXEC_FEATURE, SESSION_EXEC_EXACT_FEATURE },
+	] = await Promise.all([
+		import("../../local-executor/availability"),
+		import("../../../../shared/executor-protocol"),
+	]);
+	// An executor without the exact feature (one started by an older NarraFork, not
+	// yet upgraded) would run the command through its own login shell and environment.
+	const endpoint = await localExecutorEndpointWithin([
+		SESSION_DURABLE_FEATURE,
+		SESSION_EXEC_FEATURE,
+		SESSION_EXEC_EXACT_FEATURE,
+	]);
+	if (!endpoint) return null;
+	const [{ startBackgroundExecSession }, { isDefiniteRefusal }] = await Promise.all([
+		import("../../../services/remote-session-exec"),
+		import("../../../terminal/remote-session"),
+	]);
+	try {
+		return await startBackgroundExecSession({
+			endpoint,
+			command: params.command,
+			exact: { cmd: argv },
+			cwd: params.cwd,
+			env,
+			...(params.signal ? { signal: params.signal } : {}),
+			background,
+		});
+	} catch (error) {
+		// Only a start known not to have happened runs here instead: anything else (a
+		// timeout, a lost answer) may have started the command in the executor already.
+		if (!isDefiniteRefusal(error) || params.signal?.aborted || !background.unbind) throw error;
+		await background.unbind();
+		const { logger } = await import("../../logger");
+		logger.warn("The local executor refused a background command; running it directly", {
+			taskId: background.taskId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return null;
+	}
+}
+
 /** Wrap a node ChildProcess into the ExecHandle contract. */
 class LocalExecHandle implements ExecHandle {
 	readonly pid?: number;
@@ -795,6 +876,23 @@ export class LocalBackend implements ExecutionBackend {
 		}
 		if (params.env) env = { ...env, ...params.env };
 
+		// A background command prefers a session of the local executor: it outlives this
+		// process and is re-attached after a restart, whatever its kind. It runs the
+		// argv the direct spawn below would.
+		const sessionArgv = params.backgroundSession
+			? executorShellArgv(shellInfo, params.command, freshEnv)
+			: null;
+		if (params.backgroundSession && sessionArgv) {
+			const session = await startLocalBackgroundSession(
+				params,
+				params.backgroundSession,
+				// Windows names are case-insensitive: one entry each, as spawn would pick.
+				isWin ? windowsSpawnEnvironment(env) : env,
+				sessionArgv,
+			);
+			if (session) return session;
+		}
+
 		if (params.durableService && !shellInfo.loginWrap && isDurableServiceSupported()) {
 			return spawnDurableService({
 				taskId: params.durableService.taskId,
@@ -823,12 +921,9 @@ export class LocalBackend implements ExecutionBackend {
 				},
 			];
 		} else if (shellInfo.type === "powershell") {
-			const psArgs = freshEnv
-				? ["-NonInteractive", "-Command", params.command]
-				: ["-NoProfile", "-NonInteractive", "-Command", params.command];
 			spawnArgs = [
 				shellInfo.path,
-				psArgs,
+				powershellArgs(params.command, freshEnv),
 				{
 					cwd: params.cwd,
 					env,

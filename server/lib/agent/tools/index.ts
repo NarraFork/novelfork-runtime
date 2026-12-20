@@ -7,6 +7,7 @@ import { browserTool } from "./browser";
 import { contextAskTool } from "./context-ask";
 import { dangerCancelTool, dangerConfirmTool } from "./danger-reflection";
 import { DEFAULT_OFF_TOOL_NAMES } from "./default-off-tools";
+import { drawioTool } from "./drawio";
 import { editTool } from "./edit";
 import { evalTool } from "./eval";
 import {
@@ -80,6 +81,7 @@ export const OPTIONAL_TOOLS: ReadonlyMap<string, ToolDefinition> = new Map([
 	["Notification", notificationTool],
 	["Recall", recallTool],
 	["Browser", browserTool],
+	["Drawio", drawioTool],
 	["ForkNarrator", forkNarratorTool],
 	["ScheduledTask", scheduledTaskTool],
 	["NarraForkAdmin", narraforkAdminTool],

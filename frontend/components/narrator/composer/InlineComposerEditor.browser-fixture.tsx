@@ -16,6 +16,7 @@ import { createRef, useEffect, useState } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { I18nextProvider, initReactI18next } from "react-i18next";
+import { AgentReferenceOpenerContext } from "../markdown/AgentReferenceLink";
 import { composerOptimizeTarget } from "./composer-optimize-target";
 import {
 	InlineComposerEditor,
@@ -61,12 +62,16 @@ let externalDocument: (document: ComposerDocument) => void;
 let updateResources: (resources: ReadonlyMap<string, File | string>) => void;
 let toggleDisabled: (disabled: boolean) => void;
 let toggleHydrating: (hydrating: boolean) => void;
+let togglePasteChars: (chars: number | undefined) => void;
+let pasteAttachmentAccepted = true;
 let changes = 0;
 let sends = 0;
 let accepted = 0;
 let dismissed = 0;
 let opened = 0;
+const openedNarrators: string[] = [];
 let pasted: string[] = [];
+let pastedContents: string[] = [];
 let pasteCalls = 0;
 let panelDrops = 0;
 let captureNextDrop = false;
@@ -82,7 +87,9 @@ function Fixture() {
 	const [value, setValue] = useState(initial);
 	const [disabled, setDisabled] = useState(false);
 	const [hydrating, setHydrating] = useState(false);
+	const [pasteChars, setPasteChars] = useState<number | undefined>(undefined);
 	toggleHydrating = setHydrating;
+	togglePasteChars = setPasteChars;
 	const [resources, setResources] = useState<ReadonlyMap<string, File | string>>(new Map());
 	externalDocument = setValue;
 	updateResources = setResources;
@@ -103,44 +110,49 @@ function Fixture() {
 						Source text to quote
 					</div>
 					<div id="shell">
-						<InlineComposerEditor
-							ref={attachEditor}
-							elementRef={element}
-							value={value}
-							onChange={(document) => {
-								changes++;
-								if (heldEchoes) heldEchoes.push(document);
-								else setValue(document);
-							}}
-							resources={resources}
-							attachmentsHydrating={hydrating}
-							disabled={disabled}
-							placeholder="Message"
-							onRemoveAsset={(id) => removed.push(id)}
-							onOpenQuote={() => opened++}
-							onOpenImage={() => opened++}
-							onOpenFile={() => opened++}
-							onOpenAttachment={() => opened++}
-							onPasteFiles={(files) => {
-								pasteCalls++;
-								pasted = files.map((file) => file.name);
-								if (captureNextDrop && files.length) {
-									captureNextDrop = false;
-									captureBookmark("drop");
+						<AgentReferenceOpenerContext.Provider value={(id) => openedNarrators.push(id)}>
+							<InlineComposerEditor
+								ref={attachEditor}
+								elementRef={element}
+								value={value}
+								onChange={(document) => {
+									changes++;
+									if (heldEchoes) heldEchoes.push(document);
+									else setValue(document);
+								}}
+								resources={resources}
+								attachmentsHydrating={hydrating}
+								disabled={disabled}
+								placeholder="Message"
+								onRemoveAsset={(id) => removed.push(id)}
+								onOpenQuote={() => opened++}
+								onOpenImage={() => opened++}
+								onOpenFile={() => opened++}
+								onOpenAttachment={() => opened++}
+								onPasteFiles={(files) => {
+									pasteCalls++;
+									pasted = files.map((file) => file.name);
+									pastedContents = files.map((file) => `${file.type}|${file.size}`);
+									if (captureNextDrop && files.length) {
+										captureNextDrop = false;
+										captureBookmark("drop");
+									}
+								}}
+								pasteAttachmentChars={pasteChars}
+								canPasteAttachment={() => pasteAttachmentAccepted}
+								onKeyDown={(event) => {
+									if (event.key === "Enter" && !event.shiftKey) {
+										event.preventDefault();
+										sends++;
+									}
+								}}
+								controls={
+									<button type="button" id="outside">
+										Controls
+									</button>
 								}
-							}}
-							onKeyDown={(event) => {
-								if (event.key === "Enter" && !event.shiftKey) {
-									event.preventDefault();
-									sends++;
-								}
-							}}
-							controls={
-								<button type="button" id="outside">
-									Controls
-								</button>
-							}
-						/>
+							/>
+						</AgentReferenceOpenerContext.Provider>
 					</div>
 				</div>
 			</MantineProvider>
@@ -177,6 +189,26 @@ export function replaceUndoable(document: ComposerDocument) {
 export function insert(nodes: ComposerInlineNode[], assets?: ComposerAsset[]) {
 	editor.current?.insertNodes(nodes, assets);
 }
+export function copy(cut = false): Record<string, string> {
+	const transfer = new DataTransfer();
+	editor.current?.getElement()?.dispatchEvent(
+		new ClipboardEvent(cut ? "cut" : "copy", {
+			clipboardData: transfer,
+			bubbles: true,
+			cancelable: true,
+		}),
+	);
+	return Object.fromEntries([...transfer.types].map((type) => [type, transfer.getData(type)]));
+}
+export function paste(data: Record<string, string>) {
+	const transfer = new DataTransfer();
+	for (const [type, value] of Object.entries(data)) transfer.setData(type, value);
+	editor.current
+		?.getElement()
+		?.dispatchEvent(
+			new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true }),
+		);
+}
 export function selection(start: number, end = start) {
 	editor.current?.setSelection(start, end);
 	editor.current?.focus();
@@ -189,6 +221,9 @@ export function hydrating(value: boolean) {
 }
 export function resources(entries: [string, string][]) {
 	updateResources(new Map(entries));
+}
+export function fileResource(asset: ComposerAsset, content: string) {
+	updateResources(new Map([[asset.id, new File([content], asset.name, { type: asset.mimeType })]]));
 }
 const trackedURLs = new Set<string>();
 const revokedURLs = new Set<string>();
@@ -211,6 +246,14 @@ export async function fileImageResource() {
 }
 export function pasteFiles() {
 	editor.current?.insertFiles([new File(["text"], "note.txt", { type: "text/plain" })]);
+}
+/** Override the long-paste threshold; undefined restores the shared default. */
+export function pasteAttachmentChars(chars: number | undefined) {
+	togglePasteChars(chars);
+}
+/** Make the owner refuse (or accept again) a long paste as an attachment. */
+export function acceptPasteAttachment(accepted: boolean) {
+	pasteAttachmentAccepted = accepted;
 }
 export function expand(expanded: boolean) {
 	const shell = document.getElementById("shell");
@@ -280,6 +323,7 @@ export function snapshot() {
 		dismissed,
 		opened,
 		pasted,
+		pastedContents,
 		pasteCalls,
 		panelDrops,
 		objectURLs: { created: trackedURLs.size, revoked: revokedURLs.size },

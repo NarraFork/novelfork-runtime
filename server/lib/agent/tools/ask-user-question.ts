@@ -1,3 +1,4 @@
+import { readQuery } from "@server/db/worker-read";
 import {
 	assertRuntimeCanAskQuestion,
 	runtimePolicyForContext,
@@ -388,20 +389,23 @@ async function submitAsyncQuestions(
 		// The DB row id is the idempotency anchor and the tool only knows its tool_use
 		// id, so resolve one from the other — the same lookup `exit-plan-reflection`
 		// does for its own persistence.
-		const call = await db.query.narratorToolCalls.findFirst({
-			where: and(
-				eq(narratorToolCalls.narratorId, ctx.narratorId),
-				eq(narratorToolCalls.toolUseId, toolUseId),
-				eq(narratorToolCalls.toolName, "AskUserQuestion"),
-				...(ctx.toolCallBinding
-					? [
-							eq(narratorToolCalls.id, ctx.toolCallBinding.toolCallId),
-							eq(narratorToolCalls.executionAttempt, ctx.toolCallBinding.attempt),
-						]
-					: []),
-			),
-			columns: { id: true, inputJson: true, permissionDecidedBy: true },
-		});
+		const call = await readQuery(
+			db.query.narratorToolCalls.findFirst({
+				where: and(
+					eq(narratorToolCalls.narratorId, ctx.narratorId),
+					eq(narratorToolCalls.toolUseId, toolUseId),
+					eq(narratorToolCalls.toolName, "AskUserQuestion"),
+					...(ctx.toolCallBinding
+						? [
+								eq(narratorToolCalls.id, ctx.toolCallBinding.toolCallId),
+								eq(narratorToolCalls.executionAttempt, ctx.toolCallBinding.attempt),
+							]
+						: []),
+				),
+				columns: { id: true, inputJson: true, permissionDecidedBy: true },
+			}),
+			{ executionPolicy: "worker-required", maxRows: 1, timeoutMs: 30_000, signal: ctx.signal },
+		);
 		if (!call) {
 			return "Could not submit asynchronously (tool call not found). Ask again without `async` if you need an answer.";
 		}
@@ -425,7 +429,12 @@ async function submitAsyncQuestions(
 			questions: coerceAskQuestions(input.questions) as AsyncQuestionDefinition[],
 			context: typeof input.context === "string" ? input.context : null,
 			// ToolContext.userId is server-owned; the answerer's identity must never replace it.
-			executionPrincipal: { version: 1, userId: ctx.userId ?? null },
+			executionPrincipal: {
+				version: 1,
+				userId: ctx.userId ?? null,
+				...(ctx.scheduledTaskId ? { scheduledTaskId: ctx.scheduledTaskId } : {}),
+				...(ctx.crossRecallRestricted ? { crossRecallRestricted: true } : {}),
+			},
 			// `deferredByUser` is set by the permission gate when the user pressed "answer
 			// later" on a BLOCKING prompt. Recording that distinction matters for reading
 			// the history back: the agent did not choose to defer, the user did.

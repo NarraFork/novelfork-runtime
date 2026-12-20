@@ -9,7 +9,13 @@
  * narrator surface the team rides on and the project mutations.
  */
 
-import type { TeamListResponse, TeamOverlapResponse } from "@shared/project-teams";
+import { PROJECT_TEAM_CARDS_LIMIT } from "@shared/project-overview";
+import type {
+	TeamBaseBranchesResponse,
+	TeamListResponse,
+	TeamOverlapResponse,
+	TeamPathLocksResponse,
+} from "@shared/project-teams";
 import { Hono } from "hono";
 import { ValidationError } from "../lib/errors";
 import { narratorPrincipalOf } from "../lib/narrator-access";
@@ -17,21 +23,29 @@ import { projectPrincipalOf, requireProjectAccess } from "../lib/project-access"
 import {
 	createProjectTeamSchema,
 	listProjectTeamsQuerySchema,
-	releaseTeamLockSchema,
+	releasePathLockSchema,
 	teamActivityQuerySchema,
+	teamBaseBranchesParamsSchema,
 	teamBoardQuerySchema,
+	teamWorkDiffQuerySchema,
+	teamWorkStatsQuerySchema,
 	updateProjectTeamSchema,
+	upgradeProjectTeamSchema,
 } from "../lib/validators";
 import { hasProjectAccess } from "../services/project-acl";
+import { readTeamBaseBranches } from "../services/teams/team-base-branches";
 import {
 	readTeamActivity,
 	readTeamApprovals,
 	readTeamBoardColumn,
+	readTeamCards,
 	readTeamMembersPage,
 	readTeamPageSummary,
 	readTeamRunning,
 } from "../services/teams/team-board";
-import { forceReleaseExclusiveLock, readProjectOverlaps } from "../services/teams/team-overlap";
+import { disbandTeam, upgradeSessionToTeam } from "../services/teams/team-conversion";
+import { readProjectOverlaps } from "../services/teams/team-overlap";
+import { forcePathLockRelease, readProjectPathLocks } from "../services/teams/team-path-locks";
 import {
 	archiveTeam,
 	createTeam,
@@ -40,6 +54,11 @@ import {
 	unarchiveTeam,
 	updateTeam,
 } from "../services/teams/team-service";
+import {
+	readWorkFileDiff,
+	readWorkItemDetail,
+	readWorkStats,
+} from "../services/teams/team-work-view";
 import { requireSqliteProjectMutation } from "./projects";
 
 export const projectTeamRoutes = new Hono();
@@ -56,7 +75,11 @@ projectTeamRoutes.use("/:projectId/team-overlaps", async (_c, next) => {
 	requireSqliteProjectMutation("Project teams");
 	return next();
 });
-projectTeamRoutes.use("/:projectId/team-locks/*", async (_c, next) => {
+projectTeamRoutes.use("/:projectId/path-locks", async (_c, next) => {
+	requireSqliteProjectMutation("Project teams");
+	return next();
+});
+projectTeamRoutes.use("/:projectId/path-locks/*", async (_c, next) => {
 	requireSqliteProjectMutation("Project teams");
 	return next();
 });
@@ -76,23 +99,59 @@ projectTeamRoutes.get("/:projectId/teams", async (c) => {
 		status: c.req.query("status") ?? undefined,
 		limit: c.req.query("limit") ?? undefined,
 		cursor: c.req.query("cursor") ?? undefined,
+		counts: c.req.query("counts") ?? undefined,
 	});
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
-	const result: TeamListResponse = await listProjectTeams(
-		projectId,
-		narratorPrincipalOf(c),
-		parsed.data,
+	const { counts, ...options } = parsed.data;
+	const result: TeamListResponse = await listProjectTeams(projectId, narratorPrincipalOf(c), {
+		...options,
+		// Card numbers cost a few indexed reads per team: a page of them is at most 24 teams.
+		limit: counts ? Math.min(options.limit, PROJECT_TEAM_CARDS_LIMIT) : options.limit,
+	});
+	if (!counts) return c.json(result);
+	const cards = await readTeamCards(
+		result.teams.map((team) => ({ id: team.id, member: team.access === "write" })),
+		c.req.raw.signal,
 	);
-	return c.json(result);
+	return c.json({
+		...result,
+		teams: result.teams.map((team) => ({ ...team, card: cards.get(team.id) })),
+	});
 });
 
+/**
+ * Create a team, or (with `fromNarratorId`) turn an existing session into its coordinator: the
+ * session's owner or an admin, an idle ordinary session of this project (`team-conversion.ts`).
+ */
 projectTeamRoutes.post("/:projectId/teams", async (c) => {
 	const projectId = c.req.param("projectId");
 	await requireProjectAccess(c, projectId, "write");
-	const parsed = createProjectTeamSchema.safeParse(await jsonBody(c));
+	const body = await jsonBody(c);
+	if (body && typeof body === "object" && "fromNarratorId" in body) {
+		const upgrade = upgradeProjectTeamSchema.safeParse(body);
+		if (!upgrade.success) throw new ValidationError(upgrade.error.message);
+		const team = await upgradeSessionToTeam({ projectId, ...upgrade.data }, narratorPrincipalOf(c));
+		return c.json(team, 201);
+	}
+	const parsed = createProjectTeamSchema.safeParse(body);
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
 	const team = await createTeam({ projectId, ...parsed.data }, narratorPrincipalOf(c));
 	return c.json(team, 201);
+});
+
+/**
+ * P3a: the project repository's branches for a team's base picker. Project write, as creating or
+ * upgrading a team and changing its base need (a static segment, so it is registered before
+ * `/:teamId`). Git failing or slow is answered 200 with
+ * `available: false`: the dialog falls back to a text field and the team route checks the base.
+ */
+projectTeamRoutes.get("/:projectId/teams/branches", async (c) => {
+	const parsed = teamBaseBranchesParamsSchema.safeParse({ projectId: c.req.param("projectId") });
+	if (!parsed.success) throw new ValidationError(parsed.error.message);
+	const project = await requireProjectAccess(c, parsed.data.projectId, "write");
+	c.header("Cache-Control", "no-store");
+	const result: TeamBaseBranchesResponse = await readTeamBaseBranches(project);
+	return c.json(result);
 });
 
 projectTeamRoutes.get("/:projectId/teams/:teamId", async (c) => {
@@ -104,6 +163,11 @@ projectTeamRoutes.get("/:projectId/teams/:teamId", async (c) => {
 	return c.json(team);
 });
 
+/**
+ * A member changes the team's base, brief or settings. A new base also needs project write (403
+ * `TEAM_COORDINATOR_PROJECT_WRITE_REQUIRED`, `team-service.ts:updateTeam`); the rest keep the
+ * coordinator grant alone, as archiving and unarchiving do.
+ */
 projectTeamRoutes.patch("/:projectId/teams/:teamId", async (c) => {
 	const parsed = updateProjectTeamSchema.safeParse(await jsonBody(c));
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
@@ -134,6 +198,16 @@ projectTeamRoutes.post("/:projectId/teams/:teamId/unarchive", async (c) => {
 	return c.json(team);
 });
 
+/**
+ * Disband the team and keep its coordinator as an ordinary session: the session's owner or an
+ * admin, the coordinator idle, no live work. The team's work items and activity are deleted.
+ */
+projectTeamRoutes.post("/:projectId/teams/:teamId/disband", async (c) => {
+	const projectId = c.req.param("projectId");
+	await requireProjectAccess(c, projectId, "write");
+	return c.json(await disbandTeam(c.req.param("teamId"), narratorPrincipalOf(c), projectId));
+});
+
 // ── P4: the team page (read-only, bounded, cursor-paged) ─────────────────────
 
 projectTeamRoutes.get("/:projectId/teams/:teamId/summary", async (c) => {
@@ -152,6 +226,7 @@ projectTeamRoutes.get("/:projectId/teams/:teamId/board", async (c) => {
 		column: c.req.query("column") ?? undefined,
 		limit: c.req.query("limit") ?? undefined,
 		cursor: c.req.query("cursor") ?? undefined,
+		state: c.req.query("state") ?? undefined,
 	});
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
 	c.header("Cache-Control", "no-store");
@@ -169,6 +244,8 @@ projectTeamRoutes.get("/:projectId/teams/:teamId/events", async (c) => {
 	const parsed = teamActivityQuerySchema.safeParse({
 		limit: c.req.query("limit") ?? undefined,
 		cursor: c.req.query("cursor") ?? undefined,
+		kinds: c.req.query("kinds") ?? undefined,
+		since: c.req.query("since") ?? undefined,
 	});
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
 	c.header("Cache-Control", "no-store");
@@ -216,30 +293,92 @@ projectTeamRoutes.get("/:projectId/teams/:teamId/running", async (c) => {
 	);
 });
 
+// ── R: the redesigned team page (work list sizes, the work item drawer) ──────────────────────
+
+/** Lines added / removed and files changed of up to 50 work items (readers; bounded git). */
+projectTeamRoutes.get("/:projectId/teams/:teamId/work-stats", async (c) => {
+	const parsed = teamWorkStatsQuerySchema.safeParse({ ids: c.req.query("ids") ?? "" });
+	if (!parsed.success) throw new ValidationError(parsed.error.message);
+	c.header("Cache-Control", "no-store");
+	return c.json(
+		await readWorkStats(
+			c.req.param("teamId"),
+			narratorPrincipalOf(c),
+			c.req.param("projectId"),
+			parsed.data.ids,
+		),
+	);
+});
+
+/** The work item drawer: branch, commits ahead, changed files, review rounds, its timeline. */
+projectTeamRoutes.get("/:projectId/teams/:teamId/work/:itemId", async (c) => {
+	c.header("Cache-Control", "no-store");
+	return c.json(
+		await readWorkItemDetail(
+			c.req.param("teamId"),
+			narratorPrincipalOf(c),
+			c.req.param("projectId"),
+			c.req.param("itemId"),
+		),
+	);
+});
+
+/** One changed file's diff, read when the drawer opens it (capped). */
+projectTeamRoutes.get("/:projectId/teams/:teamId/work/:itemId/diff", async (c) => {
+	const parsed = teamWorkDiffQuerySchema.safeParse({ path: c.req.query("path") ?? "" });
+	if (!parsed.success) throw new ValidationError(parsed.error.message);
+	c.header("Cache-Control", "no-store");
+	return c.json(
+		await readWorkFileDiff(
+			c.req.param("teamId"),
+			narratorPrincipalOf(c),
+			c.req.param("projectId"),
+			c.req.param("itemId"),
+			parsed.data.path,
+		),
+	);
+});
+
 /**
  * Who is changing what across the project's teams (X): files touched by two or more active work
- * items, the exclusive paths and the lock. Project read; each team's items are shown as far as
+ * items, and the project's exclusive paths. Project read; each team's items are shown as far as
  * the caller may read that team's coordinator. Reads stored paths only (no git).
  */
 projectTeamRoutes.get("/:projectId/team-overlaps", async (c) => {
 	const projectId = c.req.param("projectId");
-	const project = await requireProjectAccess(c, projectId, "read");
-	const canManageProject = await hasProjectAccess(project, projectPrincipalOf(c), "manage");
-	const result: TeamOverlapResponse = await readProjectOverlaps(projectId, narratorPrincipalOf(c), {
-		canManageProject,
-	});
+	await requireProjectAccess(c, projectId, "read");
+	const result: TeamOverlapResponse = await readProjectOverlaps(projectId, narratorPrincipalOf(c));
 	return c.json(result);
 });
 
-/** A person with project manage access releases the exclusive lock from its holder (recorded). */
-projectTeamRoutes.post("/:projectId/team-locks/release", async (c) => {
+/**
+ * The project's exclusive paths and their holders (Q4). Project read; a holder is shown as far as
+ * the caller may read its team's coordinator. `canRelease`: the caller has project manage access.
+ */
+projectTeamRoutes.get("/:projectId/path-locks", async (c) => {
+	const projectId = c.req.param("projectId");
+	const project = await requireProjectAccess(c, projectId, "read");
+	const canManageProject = await hasProjectAccess(project, projectPrincipalOf(c), "manage");
+	const result: TeamPathLocksResponse = await readProjectPathLocks(
+		projectId,
+		narratorPrincipalOf(c),
+		{ canManageProject },
+	);
+	return c.json(result);
+});
+
+/**
+ * A person with project manage access releases one exclusive path's holder: recorded on the
+ * holder's team (`lock.released`, forced) and told to the holder without waking it.
+ */
+projectTeamRoutes.post("/:projectId/path-locks/release", async (c) => {
 	const projectId = c.req.param("projectId");
 	await requireProjectAccess(c, projectId, "manage");
-	const parsed = releaseTeamLockSchema.safeParse(await jsonBody(c));
+	const parsed = releasePathLockSchema.safeParse(await jsonBody(c));
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
-	const result = await forceReleaseExclusiveLock({
+	const result = await forcePathLockRelease({
 		projectId,
-		workItemId: parsed.data.workItemId,
+		pattern: parsed.data.pattern,
 		userId: projectPrincipalOf(c).userId,
 		reason: parsed.data.reason,
 	});

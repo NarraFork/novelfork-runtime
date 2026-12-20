@@ -168,8 +168,10 @@ export const BUILTIN_ROUTINES: BuiltinRoutine[] = [
 		category: "tools",
 		tool: {
 			toolName: "Recall",
-			descriptionEn: "Search and browse all narrator conversations",
-			descriptionZh: "搜索和浏览所有叙述者对话",
+			descriptionEn:
+				"Find and page saved conversations by title and creation time. Recall saved messages with role/origin filters, paged context and original/tool evidence (current conversation by default).",
+			descriptionZh:
+				"按标题和创建时间分页查找历史会话；按角色/来源检索消息，分页浏览并读取原文或工具证据（默认当前会话）",
 		},
 	},
 	{
@@ -180,6 +182,17 @@ export const BUILTIN_ROUTINES: BuiltinRoutine[] = [
 			toolName: "Browser",
 			descriptionEn: "Interactive browser — navigate, click, fill forms, take screenshots",
 			descriptionZh: "交互式浏览器 — 导航、点击、填写表单、截图",
+		},
+	},
+	{
+		id: "drawio",
+		type: "tool",
+		category: "tools",
+		tool: {
+			toolName: "Drawio",
+			descriptionEn:
+				"Shared draw.io canvas — draw, edit and screenshot diagrams the user can also edit by hand",
+			descriptionZh: "共享 draw.io 画布 — 作画、改图并截图，用户也可以在面板里手改",
 		},
 	},
 	{

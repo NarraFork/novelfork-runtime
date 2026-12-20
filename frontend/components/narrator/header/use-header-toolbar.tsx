@@ -220,12 +220,18 @@ export function useHeaderToolbar(options: UseHeaderToolbarOptions): UseHeaderToo
 					return dock ? dock.openToolTypes.has("search") : mobileToolPanel === "search";
 				case "browser":
 					return dock ? dock.openToolTypes.has("browser") : mobileToolPanel === "browser";
+				case "drawio":
+					return dock ? dock.openToolTypes.has("drawio") : mobileToolPanel === "drawio";
 				case "userchat":
 					return dock ? dock.openToolTypes.has("userchat") : mobileToolPanel === "userchat";
 				case "filetree":
 					return dock ? dock.openToolTypes.has("filetree") : mobileToolPanel === "filetree";
 				case "timeline":
 					return dock ? dock.openToolTypes.has("timeline") : mobileToolPanel === "timeline";
+				case "communication":
+					return dock
+						? dock.openToolTypes.has("communication")
+						: mobileToolPanel === "communication";
 				default:
 					return false;
 			}
@@ -263,9 +269,11 @@ export function useHeaderToolbar(options: UseHeaderToolbarOptions): UseHeaderToo
 				case "git":
 				case "search":
 				case "browser":
+				case "drawio":
 				case "userchat":
 				case "filetree":
 				case "timeline":
+				case "communication":
 					if (dock) dock.toggleToolPanel(id);
 					else {
 						const kind = id as MobileToolPanelKind;

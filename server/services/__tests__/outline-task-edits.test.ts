@@ -54,7 +54,13 @@ const {
 
 const NOW = "2026-11-03T00:00:00.000Z";
 
+// The board-refresh merge window is read when each timer is armed; a short one keeps every
+// "wait for the refresh" below from sleeping a quarter second while still merging bursts.
+const realBoardMs = OUTLINE_TASK_EDIT_TIMING.boardMs;
+OUTLINE_TASK_EDIT_TIMING.boardMs = 80;
+
 afterAll(() => {
+	OUTLINE_TASK_EDIT_TIMING.boardMs = realBoardMs;
 	mock.restore();
 });
 
@@ -301,7 +307,7 @@ describe("a person's changes to a session's tasks", () => {
 		const sub = await realSession.drainInjectionsIntoHistory(
 			{ narratorId: id } as Parameters<typeof realSession.drainInjectionsIntoHistory>[0],
 			"en",
-			{ parentNarratorId: id, parentToolUseId: "toolu_x" },
+			true,
 		);
 		expect(sub.text).not.toContain("Write the docs");
 		expect(await takeOutlineTaskEditNotice(id, "en")).not.toBeNull();

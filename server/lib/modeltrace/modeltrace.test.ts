@@ -19,19 +19,20 @@ function sample(
 
 const full = [sample(298), sample(300), sample(309)];
 
-test("embedded assets match the pinned SDK commit", async () => {
-	// Upstream: Ikaleio/lm-detector at 1e58ed83c1cde17f88cba89560ad4d083042ae92.
-	// data/unified_bank.json (SHA-256 167edd84bd310bf30775245672944e3201e5ae6b77c5aab40a516494f7cd39fd)
-	// was projected in original order to built_at and models[{id, display_name,
-	// family, family_name, response_count}], the same fields used by its SDK bundle.
+test("embedded assets match the pinned dubias data commit and include GPT-6.3", async () => {
+	// Upstream: Ikaleio/dubias at dbd87fdc57e20a7f4409e54f24009154968ee680.
 	const assets = [
-		["unified_bank.json", "427823368d3218332b8f00cd46a0689848d96c60f39839e4434e67de36f47179"],
-		["shared_detector.bin", "6a102f86c3f8a9aeeb052edfbdf5edf6f9e891ac6693129a4e007139c74861f6"],
+		["unified_bank.json", "b0b76b0c7b192b7e8a3fea3becb1245fd321e0f2c7c5e90215a7861d90690845"],
+		["shared_detector.bin", "0dd5c242c23eeda1b936e200faaf665e54fca95e2787065127c005e6dd346236"],
 	];
 	for (const [name, expected] of assets) {
 		const content = await Bun.file(join(import.meta.dir, name)).arrayBuffer();
 		expect(Bun.CryptoHasher.hash("sha256", content, "hex")).toBe(expected);
 	}
+	const bank = (await Bun.file(join(import.meta.dir, "unified_bank.json")).json()) as {
+		models: Array<{ id: string }>;
+	};
+	expect(bank.models.some(({ id }) => id === "gpt-6.3-astra")).toBe(true);
 });
 
 test("generates one upstream challenge and asks the current model not to delegate", () => {
@@ -62,6 +63,8 @@ test("real Worker returns SDK decisions and softmax weights normalized over the 
 		{ text: "I cannot comply.", expected_count: 300 },
 	]);
 	expect(partial.decision).toBe("partial");
+	expect(partial.acceptedSampleIndexes).toEqual([0]);
+	expect(scored.acceptedSampleIndexes).toEqual([0, 1, 2]);
 	expect(partial.results).toHaveLength(5);
 	const sdk = await loadDetector({ source: import.meta.dir });
 	const source = sdk.analyze([full[0]]).results;
@@ -76,10 +79,11 @@ test("real Worker returns SDK decisions and softmax weights normalized over the 
 	expect(partial.results.reduce((sum, row) => sum + (row.probability ?? 0), 0)).toBeLessThan(1);
 
 	expect(await makeModelTraceRunner()([{ text: "I cannot comply.", expected_count: 300 }])).toEqual(
-		{ decision: "unscorable", results: [] },
+		{ decision: "unscorable", results: [], acceptedSampleIndexes: [] },
 	);
 	expect(await makeModelTraceRunner()([sample(300, (i) => i + 1)])).toEqual({
 		decision: "not_model",
+		acceptedSampleIndexes: [0],
 		results: [],
 	});
 });
@@ -145,6 +149,14 @@ for (const [name, fault] of [
 					decision: "partial",
 					results: [{ model: "bad", displayName: "bad", probability: 1.01 }],
 				},
+			}),
+	],
+	[
+		"invalid accepted sample indices",
+		(worker: EventEmitter) =>
+			worker.emit("message", {
+				type: "ranked",
+				ranking: { decision: "unscorable", results: [], acceptedSampleIndexes: [0, 0] },
 			}),
 	],
 	["load failure", (worker: EventEmitter) => worker.emit("message", { type: "unavailable" })],

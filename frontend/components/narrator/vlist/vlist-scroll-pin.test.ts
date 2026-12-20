@@ -102,8 +102,10 @@ async function loadedTopHarness(itemCount = 40, narratorId = "loaded-top") {
 	};
 	const bindings = {
 		narratorId,
+		suspendedRef: { current: false },
 		jumpTokenRef,
 		loadedTopNarratorRef,
+		setJumpedRoundSeq: () => {},
 		viewportRef: { current: node },
 		pinnedToBottomRef,
 		textReadingDetachedRef,
@@ -173,7 +175,13 @@ async function loadedTopHarness(itemCount = 40, narratorId = "loaded-top") {
 			olderHistoryIntentAtRef,
 			writeScrollTop,
 		});
-	const liveBindings = { ...bindings, writeScrollTop, readViewportView };
+	const liveBindings = {
+		...bindings,
+		writeScrollTop,
+		readViewportView,
+		hasNextRef: { current: false },
+		loadTailAsyncRef: { current: async () => true },
+	};
 	const readCurrentView = shellScrollCallback<
 		() => {
 			scrollTop: number;
@@ -197,7 +205,9 @@ async function loadedTopHarness(itemCount = 40, narratorId = "loaded-top") {
 		...liveBindings,
 		scrollRafRef: { current: 0 },
 		BOTTOM_DISTANCE_EPSILON: 1,
+		hasNextRef: { current: false },
 		maybeAutoLoadOlder: () => {},
+		maybeAutoLoadNewer: () => {},
 		olderHistoryIntentAtRef,
 		onUnreadCountChange: undefined,
 		onAtBottomChange: undefined,
@@ -230,6 +240,70 @@ async function loadedTopHarness(itemCount = 40, narratorId = "loaded-top") {
 }
 
 describe("loaded-history scroll-to-top action", () => {
+	it("keeps a suspended queued scroll frame and older-history admission inert", async () => {
+		const harness = await loadedTopHarness();
+		const before = harness.readState();
+		const originalTop = harness.bindings.scrollTopRef.current;
+		harness.bindings.suspendedRef.current = true;
+		harness.readerScrollTo(0);
+		expect(harness.bindings.scrollTopRef.current).toBe(originalTop);
+		expect(harness.readState()).toEqual(before);
+		expect(harness.events).toEqual([]);
+		let olderLoads = 0;
+		const maybeAutoLoadOlder = shellScrollCallback<(top: number, atBottom: boolean) => void>(
+			harness.source,
+			"maybeAutoLoadOlder",
+			{
+				suspendedRef: harness.bindings.suspendedRef,
+				olderHistoryIntentAtRef: harness.olderHistoryIntentAtRef,
+				autoLoadEnabledRef: { current: true },
+				hasPrevRef: { current: true },
+				loadingOlderRef: { current: false },
+				loadOlderRef: { current: () => olderLoads++ },
+				resolveOlderHistoryAutoLoad,
+				OLDER_LOAD_TRIGGER_PX: 400,
+				Date: { now: () => 10_001 },
+			},
+		);
+		maybeAutoLoadOlder(0, false);
+		expect(olderLoads).toBe(0);
+		expect(harness.olderHistoryIntentAtRef.current).toBe(10_000);
+		harness.bindings.suspendedRef.current = false;
+		maybeAutoLoadOlder(0, false);
+		expect(olderLoads).toBe(1);
+	});
+
+	it("keeps first-screen fill paused until the surface resumes", async () => {
+		const harness = await loadedTopHarness(1);
+		const fill = sliceBracketedRegion(
+			harness.source.slice(harness.source.indexOf("// First-screen fill:")),
+			"useEffect(",
+		);
+		if (!fill) throw new Error("Missing first-screen fill effect");
+		const code = new Bun.Transpiler({ loader: "tsx" }).transformSync(`${fill};`);
+		let olderLoads = 0;
+		const bindings = {
+			suspended: true,
+			pinnedToBottomRef: harness.bindings.pinnedToBottomRef,
+			pinnedToBottom: true,
+			pretextDocument: { status: "ready" },
+			hasPrev: true,
+			loadingOlder: false,
+			viewportHeight: harness.node.clientHeight,
+			exactLayout: { totalHeight: 100 },
+			ITEM_OVERSCAN: 400,
+			getLastTrimAt: () => 0,
+			loadOlder: () => olderLoads++,
+			useEffect: (callback: () => void) => callback(),
+		};
+		const run = () => new Function(...Object.keys(bindings), code)(...Object.values(bindings));
+		run();
+		expect(olderLoads).toBe(0);
+		bindings.suspended = false;
+		run();
+		expect(olderLoads).toBe(1);
+	});
+
 	it("invalidates jumps, cancels the follower and synchronously unpins before writing the window", async () => {
 		const harness = await loadedTopHarness();
 		harness.toTop();
@@ -259,6 +333,7 @@ describe("loaded-history scroll-to-top action", () => {
 			harness.source,
 			"maybeAutoLoadOlder",
 			{
+				suspendedRef: harness.bindings.suspendedRef,
 				olderHistoryIntentAtRef: harness.olderHistoryIntentAtRef,
 				autoLoadEnabledRef: { current: true },
 				hasPrevRef: { current: true },
@@ -317,6 +392,9 @@ describe("loaded-history scroll-to-top action", () => {
 				},
 				narratorId: "loaded-top",
 				dataSource: undefined,
+				onPromoteRound: () => {},
+				PAGE_PADDING: 16,
+				renderItemsRef: { current: [] },
 				t: (key: string) => key,
 			});
 			const pendingJump = jump({ domIds: ["missing"], targetIds: ["missing"] });
@@ -433,6 +511,9 @@ describe("loaded-history scroll-to-top action", () => {
 					messageIdFromTarget: (id: string) => id,
 					resolveJumpTargetSeq: async () => null,
 					dataSource: undefined,
+					onPromoteRound: () => {},
+					PAGE_PADDING: 16,
+					renderItemsRef: { current: [] },
 					t: (key: string) => key,
 				});
 				expect(await jump({ domIds: ["missing"], targetIds: ["missing"] })).toBe(false);
@@ -651,9 +732,9 @@ describe("loaded-history scroll-to-top action", () => {
 		}
 	});
 
-	it("releases the loaded-top intent for marker and bottom navigation", async () => {
+	it("releases the loaded-top intent for bottom navigation", async () => {
 		const { getScrollBottomTarget } = await import("./vlist-exact-scroll");
-		for (const name of ["handleUserMarkerJump", "handleCompactMarkerJump", "scrollToBottom"]) {
+		for (const name of ["scrollToBottom"]) {
 			const harness = await loadedTopHarness();
 			harness.toTop();
 			const navigate = shellScrollCallback<(target: { top: number } | boolean) => void>(
@@ -662,11 +743,9 @@ describe("loaded-history scroll-to-top action", () => {
 				{
 					...harness.bindings,
 					getScrollBottomTarget,
-					resolveVListUserMarkerScrollTop: (top: number) => top,
-					VLIST_USER_MARKER_JUMP_LEAD: 0,
 				},
 			);
-			navigate(name === "scrollToBottom" ? true : { top: 12 });
+			navigate(true);
 			expect(harness.bindings.loadedTopNarratorRef.current).toBeNull();
 			harness.correction(24, "item");
 			expect(harness.node.scrollTop).toBe(24);
@@ -740,6 +819,7 @@ describe("loaded-history scroll-to-top action", () => {
 		);
 		if (!fill) throw new Error("Missing first-screen fill effect");
 		const fillBindings = {
+			suspended: false,
 			pinnedToBottomRef: harness.bindings.pinnedToBottomRef,
 			pinnedToBottom: true,
 			pretextDocument: { status: "ready" },
@@ -956,7 +1036,9 @@ describe("upward scroll intent loads older history without a wheel event", () =>
 			source.indexOf("const revealMounted = () =>"),
 			source.indexOf("const revealByLayout = async"),
 		);
-		expect(reveal).toContain("writeScrollTop(jumpTargetScrollTop(node, element))");
+		expect(reveal).toContain(
+			"writeScrollTop(jumpTargetScrollTop(node, element, { align, topPadding: PAGE_PADDING }))",
+		);
 		expect(reveal).not.toContain("element.scrollIntoView(");
 	});
 });

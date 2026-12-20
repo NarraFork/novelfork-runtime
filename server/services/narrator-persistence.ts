@@ -32,6 +32,7 @@ import {
 } from "drizzle-orm";
 import { activeDatabaseBackend, db, sqlite } from "../db";
 import {
+	agentMessageTasks,
 	fileChangeExecutionSegments,
 	narratorBlocks,
 	narratorBufferedMessages,
@@ -78,7 +79,7 @@ import { dualBroadcastToNarrator } from "../websocket/narrator-dual-broadcast";
 import { broadcastToNarrator } from "../websocket/narrator-ws";
 import { createMailboxStore } from "./agent-runtime/mailbox";
 import type { MailboxClaim } from "./agent-runtime/mailbox-types";
-import { getExecutionOwner, preserveHeldSubstatus } from "./agent-runtime/ownership";
+import { getExecutionOwner } from "./agent-runtime/ownership";
 import type { PgMaterializer } from "./agent-runtime/postgres-runtime-queue";
 import { RuntimeReadConflictError } from "./agent-runtime/read-conflict";
 import { backgroundOccupancyStore } from "./background-occupancy-store";
@@ -115,6 +116,18 @@ import {
 	raiseSeqFloorForClaim,
 } from "./narrator-refs/seq-store";
 import { assertSqliteNarratorOperation, getNarratorMessageRefsPort } from "./narrator-refs/store";
+import {
+	assertNoLazyChildrenForHistoryRewriteTx,
+	ensureRefsCoverMessage,
+	prepareLazyChildrenForHistoryRewrite,
+} from "./narrator-refs-backfill";
+import { assertNarratorNotReverting, withNarratorWorkAdmission } from "./narrator-session-state";
+import {
+	type CommittedNarratorStatus as CommittedStatus,
+	committedNarratorStatusPatch as committedStatusPatch,
+	narratorStatusPatchColumns as statusPatchColumns,
+	versionNarratorStatusCommit,
+} from "./narrator-status-version";
 import { preserveTurnTimingSubstatus, transitionTurnTimingSubstatus } from "./narrator-turn-timing";
 import {
 	assertRecoveryFields,
@@ -1349,18 +1362,26 @@ async function writeSubstatus(
 ) {
 	// Retry on transient SQLite locks so a busy DB never leaves a stale substatus
 	// tag (e.g. "reflecting"/"reasoning") stuck on the narrator forever.
-	await withDbRetry(
+	const committed = await withDbRetry(
 		async () =>
 			db.transaction((tx) => {
 				assertNarratorRead(tx, narratorId, observed);
-				tx.update(narrators)
-					.set({ substatus: JSON.stringify(substatus), updatedAt: now })
-					.where(eq(narrators.id, narratorId))
-					.run();
+				return versionNarratorStatusCommit(
+					tx
+						.update(narrators)
+						.set({
+							substatus: JSON.stringify(substatus),
+							updatedAt: sql`case when ${narrators.updatedAt} > ${now} then ${narrators.updatedAt} else ${now} end`,
+						})
+						.where(eq(narrators.id, narratorId))
+						.returning(statusPatchColumns)
+						.get(),
+				);
 			}),
 		{ label: "writeSubstatus", maxRetries: 5 },
 	);
-	backgroundOccupancyStore.refreshNarrator(narratorId);
+	if (committed) backgroundOccupancyStore.refreshNarrator(narratorId);
+	return committed;
 }
 
 /**
@@ -1694,6 +1715,7 @@ export async function recoverStaleCompactingMessages(
  * pass it when the recipient is a subagent whose page drops the filter.
  */
 export interface MessagePlacementOptions {
+	messageTask?: import("./narrator-refs/port").RefOperationOptions["messageTask"];
 	recoveryGuard?: { narrator?: RestartNarrator; parentTurn?: ParentRecoveryTurn };
 	composerDocument?: import("@shared/composer-document").ComposerDocument;
 	/** Reserved by the exact agent delivery; never supplied by public input. */
@@ -2053,25 +2075,28 @@ const sqliteNarratorPersistence = {
 		const pg = getNarratorMessageRefsPort();
 		if (pg) {
 			assertPgPlacement(placement);
-			const msg = await pg.append({
-				id: placement?.messageId ?? generateId(),
-				narratorId,
-				parentToolUseId,
-				role: "user",
-				contentJson: contentBlocks ?? [{ type: "text", text }],
-				composerDocument: composerDocument ?? null,
-				contextCharsJson: measureMessageCharacters(
-					"user",
-					contentBlocks ?? [{ type: "text", text }],
-					text,
-				),
-				contentText: text,
-				commandText: commandText ?? null,
-				createdBy: createdBy ?? null,
-				origin: origin?.origin ?? "user",
-				originLabel: origin?.originLabel ?? null,
-				createdAt: new Date().toISOString(),
-			});
+			const msg = await pg.append(
+				{
+					id: placement?.messageId ?? generateId(),
+					narratorId,
+					parentToolUseId,
+					role: "user",
+					contentJson: contentBlocks ?? [{ type: "text", text }],
+					composerDocument: composerDocument ?? null,
+					contextCharsJson: measureMessageCharacters(
+						"user",
+						contentBlocks ?? [{ type: "text", text }],
+						text,
+					),
+					contentText: text,
+					commandText: commandText ?? null,
+					createdBy: createdBy ?? null,
+					origin: origin?.origin ?? "user",
+					originLabel: origin?.originLabel ?? null,
+					createdAt: new Date().toISOString(),
+				},
+				placement?.messageTask ? { messageTask: placement.messageTask } : undefined,
+			);
 			queueContextCharacterRefresh(narratorId, msg.id);
 			const creator =
 				createdBy && !(placement?.messageId && origin?.origin === "assistant")
@@ -2114,6 +2139,17 @@ const sqliteNarratorPersistence = {
 							},
 						},
 					);
+					if (placement?.messageTask) {
+						tx.insert(agentMessageTasks)
+							.values({
+								sourceInboxId: id,
+								recipientId: narratorId,
+								senderId: placement.messageTask.senderId,
+								text: placement.messageTask.text,
+								createdAt: now,
+							})
+							.run();
+					}
 					return { ...created, seq };
 				});
 			},
@@ -2553,7 +2589,12 @@ const sqliteNarratorPersistence = {
 		});
 	},
 
-	async prepareFailedCompactRetry(narratorId: string, messageId: string, model?: string) {
+	async prepareFailedCompactRetry(
+		narratorId: string,
+		messageId: string,
+		model?: string,
+		expectedAttempt?: number,
+	) {
 		const now = new Date().toISOString();
 		const selectedModel = model?.trim() || settings.agent.summaryModel;
 		return withDbRetry(
@@ -2585,6 +2626,12 @@ const sqliteNarratorPersistence = {
 						throw new ValidationError("Message is not a retryable failed compact");
 					}
 
+					if (
+						expectedAttempt !== undefined &&
+						normalizeCompactAttempts(compactBlock.attempts).at(-1)?.attempt !== expectedAttempt
+					) {
+						throw new AppError("Compact attempt has changed", 409, "COMPACT_ATTEMPT_CHANGED");
+					}
 					// Read and validate the effective compact boundary in the SAME transaction
 					// that transitions this marker back to running. A failed marker is only
 					// retryable while it remains strictly after the latest successful compact.
@@ -2733,54 +2780,99 @@ const sqliteNarratorPersistence = {
 	 * the marker at a specific message instead of appending at the end.
 	 */
 	async clearContextBefore(narratorId: string, beforeMessageId: string) {
-		const id = generateId();
-		const now = new Date().toISOString();
+		return withNarratorWorkAdmission(narratorId, async () => {
+			const deadlineAt = Date.now() + 10_000;
+			// A lazy target must be local before shifting; descendants must keep their
+			// original seqs instead of following the parent's newly shifted history.
+			await ensureRefsCoverMessage(narratorId, beforeMessageId, { deadlineAt });
+			const preparedTarget = await readQueryFirst(
+				db
+					.select({ seq: narratorMessageRefs.seq })
+					.from(narratorMessageRefs)
+					.where(
+						and(
+							eq(narratorMessageRefs.narratorId, narratorId),
+							eq(narratorMessageRefs.messageId, beforeMessageId),
+						),
+					)
+					.limit(1),
+				persistenceReadOptions({ deadlineAt }),
+			);
+			if (!preparedTarget) throw new NotFoundError("Message", beforeMessageId);
+			await prepareLazyChildrenForHistoryRewrite(narratorId, preparedTarget.seq, { deadlineAt });
+			const id = generateId();
+			const now = new Date().toISOString();
 
-		const { msg, seq } = dbTransactionWithSeqFloor(narratorId, (tx) => {
-			const targetRef = tx.query.narratorMessageRefs
-				.findFirst({
-					where: and(
-						eq(narratorMessageRefs.narratorId, narratorId),
-						eq(narratorMessageRefs.messageId, beforeMessageId),
-					),
-				})
-				.sync();
-			if (!targetRef) throw new NotFoundError("Message", beforeMessageId);
+			const { msg, seq } = dbTransactionWithSeqFloor(narratorId, (tx) => {
+				assertNarratorNotReverting(narratorId);
+				const targetRef = tx.query.narratorMessageRefs
+					.findFirst({
+						where: and(
+							eq(narratorMessageRefs.narratorId, narratorId),
+							eq(narratorMessageRefs.messageId, beforeMessageId),
+						),
+					})
+					.sync();
+				if (!targetRef) throw new NotFoundError("Message", beforeMessageId);
+				const state = tx.query.narrators
+					.findFirst({
+						where: eq(narrators.id, narratorId),
+						columns: { refsInheritedFrom: true, refsBackfillCursor: true },
+					})
+					.sync();
+				const localBoundary =
+					state &&
+					((state.refsInheritedFrom === null && state.refsBackfillCursor === null) ||
+						(state.refsInheritedFrom !== null &&
+							Number.isSafeInteger(state.refsBackfillCursor) &&
+							state.refsBackfillCursor !== null &&
+							state.refsBackfillCursor >= 0 &&
+							state.refsBackfillCursor <= targetRef.seq));
+				// Shared admissions allow a fork or another rewrite during preparation.
+				// Fail closed before any insertion/shift if our prepared boundary changed.
+				if (!localBoundary || targetRef.seq !== preparedTarget.seq)
+					throw new AppError(
+						"History changed; prepare context clearing again",
+						409,
+						"HISTORY_LAZY_DEPENDENCY_CHANGED",
+					);
+				assertNoLazyChildrenForHistoryRewriteTx(tx, narratorId, targetRef.seq);
 
-			const msg = insertEnvelope(tx, {
-				id,
-				...newEnvelopeColumns(narratorId),
-				narratorId,
-				role: "system",
-				contentJson: [{ type: "compact", status: "compacted", summary: "" }],
-				contextCharsJson: { segments: [] },
-				contentText: "[Context cleared]",
-				createdAt: now,
+				const msg = insertEnvelope(tx, {
+					id,
+					...newEnvelopeColumns(narratorId),
+					narratorId,
+					role: "system",
+					contentJson: [{ type: "compact", status: "compacted", summary: "" }],
+					contextCharsJson: { segments: [] },
+					contentText: "[Context cleared]",
+					createdAt: now,
+				});
+
+				claimShiftInsertSlot(tx, narratorId, targetRef.seq);
+				tx.insert(narratorMessageRefs)
+					.values({
+						id: generateId(),
+						narratorId,
+						messageId: id,
+						seq: targetRef.seq,
+						isCompact: 1,
+					})
+					.run();
+				tx.update(narrators)
+					.set({
+						apiConversationId: null,
+						contextUsageSnapshotJson: null,
+						messageVersion: sql`${narrators.messageVersion} + 1`,
+						updatedAt: now,
+					})
+					.where(eq(narrators.id, narratorId))
+					.run();
+				return { msg, seq: targetRef.seq };
 			});
 
-			claimShiftInsertSlot(tx, narratorId, targetRef.seq);
-			tx.insert(narratorMessageRefs)
-				.values({
-					id: generateId(),
-					narratorId,
-					messageId: id,
-					seq: targetRef.seq,
-					isCompact: 1,
-				})
-				.run();
-			tx.update(narrators)
-				.set({
-					apiConversationId: null,
-					contextUsageSnapshotJson: null,
-					messageVersion: sql`${narrators.messageVersion} + 1`,
-					updatedAt: now,
-				})
-				.where(eq(narrators.id, narratorId))
-				.run();
-			return { msg, seq: targetRef.seq };
+			return { ...msg, seq };
 		});
-
-		return { ...msg, seq };
 	},
 
 	async finalizeCompactingMessage(
@@ -2792,6 +2884,7 @@ const sqliteNarratorPersistence = {
 			status?: "compacted" | "failed";
 			error?: string;
 			mode?: CompactMessageMode;
+			model?: string;
 			expectedCompactBoundaryMessageId?: string | null;
 			expectedAttempt?: number;
 			expectedSeq?: number;
@@ -2868,7 +2961,13 @@ const sqliteNarratorPersistence = {
 			// private row before finalizing so the sibling keeps its own attempt state.
 			const copied = copyMessageForNarratorTx(tx, narratorId, messageId);
 			const finished = finishCompactAttempt(
-				{ ...previous, ...(options?.mode ? { mode: options.mode } : {}) },
+				{
+					...previous,
+					...(options?.mode ? { mode: options.mode } : {}),
+					...(options?.model
+						? { attempts: [...attempts.slice(0, -1), { ...latestAttempt, model: options.model }] }
+						: {}),
+				},
 				status === "compacted" ? "completed" : "failed",
 				now,
 				options?.error,
@@ -3605,7 +3704,11 @@ const sqliteNarratorPersistence = {
 
 	async updateTitle(narratorId: string, title: string) {
 		const now = new Date().toISOString();
-		await db.update(narrators).set({ title, updatedAt: now }).where(eq(narrators.id, narratorId));
+		const { storedTitleSlug } = await import("./subagent-alias");
+		await db
+			.update(narrators)
+			.set({ title, titleSlug: storedTitleSlug(title), updatedAt: now })
+			.where(eq(narrators.id, narratorId));
 	},
 
 	async updateCwd(narratorId: string, cwd: string) {
@@ -3746,12 +3849,18 @@ const sqliteNarratorPersistence = {
 			skipErrorMessage?: boolean;
 			/** Run finalization must not unarchive a concurrently archived session. */
 			unlessArchived?: boolean;
+			/**
+			 * Leave an idle session that already records an error untouched. Decided on the
+			 * observed row, which a transaction re-asserts, so a concurrent transition
+			 * conflicts instead of being overwritten. Requires `substatus`.
+			 */
+			keepIdleError?: boolean;
 			recoveryObservation?: RestartNarrator;
 			parentRecoveryTurn?: import("./recovery-observation").ParentRecoveryTurn;
 			expectedLogicalRunId?: string | null;
 		},
 	) {
-		let wroteStatus = false;
+		let committedStatus: CommittedStatus | undefined;
 		const errorMessage = options?.errorMessage;
 		const errorCode = options?.errorCode;
 		const diagnostics = normalizeApiRequestDiagnostics(options?.diagnostics);
@@ -3779,13 +3888,6 @@ const sqliteNarratorPersistence = {
 			typeof diagnostics?.retryable === "boolean" ? diagnostics.retryable : null;
 		const turnStartedAt = setTurnStart ? now : options?.turnStartedAt;
 		let actualSubstatus = requestedSubstatus;
-		// The generation broadcast to clients: the fresh turn start when this call
-		// begins a turn, otherwise the narrator's existing turnStartedAt read from
-		// the DB. Broadcasting it on terminal (done/unread) transitions lets the
-		// notification layer key dedup on the specific execution generation, so a
-		// resubscribe snapshot for the same turn is suppressed while a new turn's
-		// completion (e.g. during a disconnect) still notifies.
-		let broadcastTurnStartedAt: string | undefined = turnStartedAt;
 		const writeStatus = async () => {
 			let observed: NarratorRead | undefined;
 			if (requestedSubstatus !== undefined) {
@@ -3802,17 +3904,21 @@ const sqliteNarratorPersistence = {
 					substatus: row.substatus,
 					turnStartedAt: row.turnStartedAt,
 				};
-				if (broadcastTurnStartedAt === undefined) {
-					broadcastTurnStartedAt = row?.turnStartedAt ?? undefined;
-				}
 				const currentSubstatus = parseSubstatus(row?.substatus);
+				if (
+					options?.keepIdleError &&
+					row?.status === "idle" &&
+					currentSubstatus.includes("error")
+				) {
+					// Skipping is itself a decision on the observation: confirm it under the lock.
+					// No commit: the caller sees `false`, as for an archived session.
+					db.transaction((tx) => assertNarratorRead(tx, narratorId, observed));
+					return;
+				}
 				actualSubstatus = preserveBackgroundCompactingSubstatus(
 					currentSubstatus,
 					requestedSubstatus,
 				);
-				// Keep the taken_over mirror alive across full-status overwrites while
-				// the user holds this session's run.
-				actualSubstatus = preserveHeldSubstatus(narratorId, actualSubstatus);
 				actualSubstatus = transitionTurnTimingSubstatus(currentSubstatus, actualSubstatus, {
 					status,
 					nowMs,
@@ -3824,7 +3930,7 @@ const sqliteNarratorPersistence = {
 			// Retry on transient SQLite locks so a status/substatus transition
 			// (e.g. clearing "reflecting" after a danger reflection ends) is never
 			// silently dropped when the DB is momentarily busy.
-			wroteStatus = await withDbRetry(
+			committedStatus = await withDbRetry(
 				async () =>
 					db.transaction((tx) => {
 						if (requestedSubstatus !== undefined) assertNarratorRead(tx, narratorId, observed);
@@ -3851,7 +3957,7 @@ const sqliteNarratorPersistence = {
 							if (!parent || parent.turnStartedAt !== options.parentRecoveryTurn.turnStartedAt)
 								throw new RuntimeReadConflictError();
 						}
-						const changed = tx
+						const committed = tx
 							.update(narrators)
 							.set({
 								status,
@@ -3870,9 +3976,9 @@ const sqliteNarratorPersistence = {
 									options?.unlessArchived ? ne(narrators.status, "archived") : undefined,
 								),
 							)
-							.returning({ id: narrators.id })
-							.all();
-						return options?.unlessArchived ? changed.length > 0 : true;
+							.returning(statusPatchColumns)
+							.get();
+						return versionNarratorStatusCommit(committed);
 					}),
 				{ label: "updateStatus.write", maxRetries: 5 },
 			);
@@ -3883,7 +3989,7 @@ const sqliteNarratorPersistence = {
 			await writeStatus();
 		}
 
-		if (options?.unlessArchived && !wroteStatus) return false;
+		if (!committedStatus) return false;
 
 		backgroundOccupancyStore.refreshNarrator(narratorId);
 		// Always emit status_changed so downstream listeners (gateway, notifications)
@@ -3959,7 +4065,7 @@ const sqliteNarratorPersistence = {
 					// `db.transaction((tx) => …)` IS the same native synchronous
 					// transaction, and going through it lets the seq claim share the
 					// single authority in narrator-refs/seq-store.ts.)
-					await withDbRetry(
+					const afterErrorStatus = await withDbRetry(
 						async () =>
 							dbTransactionWithSeqFloor(narratorId, (tx) => {
 								insertEnvelope(tx, {
@@ -3981,10 +4087,14 @@ const sqliteNarratorPersistence = {
 										isCompact: 0,
 									})
 									.run();
-								tx.update(narrators)
-									.set({ messageVersion: sql`${narrators.messageVersion} + 1` })
-									.where(eq(narrators.id, narratorId))
-									.run();
+								return versionNarratorStatusCommit(
+									tx
+										.update(narrators)
+										.set({ messageVersion: sql`${narrators.messageVersion} + 1` })
+										.where(eq(narrators.id, narratorId))
+										.returning(statusPatchColumns)
+										.get(),
+								);
 							}),
 						{ label: "persistErrorSystemMessage", maxRetries: 5 },
 					);
@@ -4004,32 +4114,26 @@ const sqliteNarratorPersistence = {
 							children: [],
 						},
 					});
+					// The error card increments messageCount after the original status commit.
+					// Publish this transaction's actual state; never promote the older patch.
+					if (afterErrorStatus)
+						broadcastToNarrator(narratorId, {
+							type: "status_change",
+							narratorId,
+							...(await committedStatusPatch(narratorId, afterErrorStatus)),
+						});
 				} catch (e) {
 					logger.warn("Failed to persist error system message", {
 						narratorId,
 						error: String(e),
 					});
 				}
-
-				// Offer to resume error subagents that the seamless "Continue" path
-				// cannot reach (background ones, or foreground ones from earlier
-				// turns). Fire-and-forget so a status write is never blocked by it.
-				void import("./narrator-subagent-recovery")
-					.then(({ persistSubagentRecoveryCard }) => persistSubagentRecoveryCard(narratorId))
-					.catch((e) => {
-						logger.warn("Failed to persist subagent recovery card", {
-							narratorId,
-							error: String(e),
-						});
-					});
 			}
 		}
 		broadcastToNarrator(narratorId, {
 			type: "status_change",
 			narratorId,
-			status,
-			substatus: actualSubstatus,
-			turnStartedAt: broadcastTurnStartedAt,
+			...(await committedStatusPatch(narratorId, committedStatus)),
 			...(backgroundWorkActive ? { backgroundWorkActive } : {}),
 		});
 	},
@@ -4056,10 +4160,6 @@ const sqliteNarratorPersistence = {
 		const normalizedErrorMessage = isError ? (errorMessage ?? null) : null;
 		const expected = Array.isArray(expectedStatus) ? expectedStatus : [expectedStatus];
 		let actualSubstatus = requestedSubstatus;
-		// The execution generation to broadcast on the terminal (done/unread)
-		// transition so clients can dedup notifications per turn (see updateStatus).
-		let broadcastTurnStartedAt: string | undefined;
-		const placeholders = expected.map(() => "?").join(",");
 		const runCompareAndSet = async () => {
 			let observed: NarratorRead | undefined;
 			if (requestedSubstatus !== undefined) {
@@ -4072,13 +4172,11 @@ const sqliteNarratorPersistence = {
 					persistenceReadOptions(options),
 				);
 				observed = row;
-				broadcastTurnStartedAt = row?.turnStartedAt ?? undefined;
 				const currentSubstatus = parseSubstatus(row?.substatus);
 				actualSubstatus = preserveBackgroundCompactingSubstatus(
 					currentSubstatus,
 					requestedSubstatus,
 				);
-				actualSubstatus = preserveHeldSubstatus(narratorId, actualSubstatus);
 				actualSubstatus = transitionTurnTimingSubstatus(currentSubstatus, actualSubstatus, {
 					status: newStatus,
 					nowMs,
@@ -4092,20 +4190,20 @@ const sqliteNarratorPersistence = {
 				async () =>
 					db.transaction((tx) => {
 						if (requestedSubstatus !== undefined) assertNarratorRead(tx, narratorId, observed);
-						const statement = sqlite.prepare(
-							substatusJson !== undefined
-								? `UPDATE narrators SET status = ?, archived_with_narrator_id = NULL, error_message = ?, substatus = ?, updated_at = ? WHERE id = ? AND status IN (${placeholders})`
-								: `UPDATE narrators SET status = ?, archived_with_narrator_id = NULL, error_message = ?, updated_at = ? WHERE id = ? AND status IN (${placeholders})`,
-						);
-						try {
-							return statement.run(
-								...(substatusJson !== undefined
-									? [newStatus, normalizedErrorMessage, substatusJson, now, narratorId, ...expected]
-									: [newStatus, normalizedErrorMessage, now, narratorId, ...expected]),
-							);
-						} finally {
-							statement.finalize();
-						}
+						const committed = tx
+							.update(narrators)
+							.set({
+								status: newStatus,
+								archivedWithNarratorId: null,
+								errorMessage: normalizedErrorMessage,
+								errorRetryable: normalizedErrorMessage ? (diagnostics?.retryable ?? null) : null,
+								updatedAt: sql`case when ${narrators.updatedAt} > ${now} then ${narrators.updatedAt} else ${now} end`,
+								...(substatusJson !== undefined && { substatus: substatusJson }),
+							})
+							.where(and(eq(narrators.id, narratorId), inArray(sql`${narrators.status}`, expected)))
+							.returning(statusPatchColumns)
+							.get();
+						return versionNarratorStatusCommit(committed);
 					}),
 				{ label: "compareAndSetStatus.write", maxRetries: 5 },
 			);
@@ -4115,7 +4213,7 @@ const sqliteNarratorPersistence = {
 				? await narratorSubstatusLock.acquire(narratorId, runCompareAndSet)
 				: await runCompareAndSet();
 
-		if (result.changes === 0) return false;
+		if (!result) return false;
 		backgroundOccupancyStore.refreshNarrator(narratorId);
 
 		// Always emit status_changed; for errors also emit narrator:error.
@@ -4156,9 +4254,7 @@ const sqliteNarratorPersistence = {
 		broadcastToNarrator(narratorId, {
 			type: "status_change",
 			narratorId,
-			status: newStatus,
-			substatus: actualSubstatus,
-			turnStartedAt: broadcastTurnStartedAt,
+			...(await committedStatusPatch(narratorId, result)),
 			...(backgroundWorkActive ? { backgroundWorkActive } : {}),
 		});
 		return true;
@@ -4186,12 +4282,13 @@ const sqliteNarratorPersistence = {
 				options?.preserveTiming === false
 					? substatus
 					: preserveTurnTimingSubstatus(parseSubstatus(row?.substatus), substatus);
-			await writeSubstatus(narratorId, actualSubstatus, undefined, row);
-			broadcastToNarrator(narratorId, {
-				type: "substatus_change",
-				narratorId,
-				substatus: actualSubstatus,
-			});
+			const committed = await writeSubstatus(narratorId, actualSubstatus, undefined, row);
+			if (committed)
+				broadcastToNarrator(narratorId, {
+					type: "substatus_change",
+					narratorId,
+					...(await committedStatusPatch(narratorId, committed)),
+				});
 		});
 	},
 
@@ -4219,12 +4316,13 @@ const sqliteNarratorPersistence = {
 			const current = parseSubstatus(row?.substatus);
 			if (current.includes(tag)) return current;
 			const updated = [...current, tag];
-			await writeSubstatus(narratorId, updated, undefined, row);
-			broadcastToNarrator(narratorId, {
-				type: "substatus_change",
-				narratorId,
-				substatus: updated,
-			});
+			const committed = await writeSubstatus(narratorId, updated, undefined, row);
+			if (committed)
+				broadcastToNarrator(narratorId, {
+					type: "substatus_change",
+					narratorId,
+					...(await committedStatusPatch(narratorId, committed)),
+				});
 			return updated;
 		});
 	},
@@ -4253,12 +4351,13 @@ const sqliteNarratorPersistence = {
 			const current = parseSubstatus(row?.substatus);
 			if (!current.includes(tag)) return current;
 			const updated = current.filter((t) => t !== tag);
-			await writeSubstatus(narratorId, updated, undefined, row);
-			broadcastToNarrator(narratorId, {
-				type: "substatus_change",
-				narratorId,
-				substatus: updated,
-			});
+			const committed = await writeSubstatus(narratorId, updated, undefined, row);
+			if (committed)
+				broadcastToNarrator(narratorId, {
+					type: "substatus_change",
+					narratorId,
+					...(await committedStatusPatch(narratorId, committed)),
+				});
 			return updated;
 		});
 	},
@@ -5598,7 +5697,7 @@ const sqliteNarratorPersistence = {
 		narratorId: string,
 		summary: string,
 		contextPercent?: number,
-		options?: { status?: "compacted" | "failed"; error?: string },
+		options?: { status?: "compacted" | "failed"; error?: string; model?: string },
 	) {
 		const now = new Date().toISOString();
 		const status = options?.status ?? "compacted";
@@ -5619,6 +5718,7 @@ const sqliteNarratorPersistence = {
 			status,
 			summary,
 			messageCount,
+			...(options?.model ? { model: options.model } : {}),
 		};
 		if (status === "failed" && options?.error) {
 			block.error = options.error;
@@ -5776,35 +5876,30 @@ const sqliteNarratorPersistence = {
 	},
 
 	async updateSegmentCompactSummary(narratorId: string, messageId: string, summary: string) {
-		const msg = fillBody(
-			await db.query.narratorMessages.findFirst({
-				...bodyColumns(),
-				where: and(eq(narratorMessages.id, messageId), eq(narratorMessages.narratorId, narratorId)),
-			}),
-		);
-		if (!msg) throw new NotFoundError("Message", messageId);
-
-		// biome-ignore lint/suspicious/noExplicitAny: dynamic JSON structure
-		const blocks = Array.isArray(msg.contentJson) ? (msg.contentJson as any[]) : [];
-		const scBlock = blocks.find(
-			// biome-ignore lint/suspicious/noExplicitAny: dynamic JSON structure
-			(b: any) => b.type === "segment_compact" && b.status === "compacted",
-		);
-		if (!scBlock) throw new ValidationError("Message is not a compacted segment compact message");
-
-		const newBlock = {
-			type: "segment_compact" as const,
-			status: "compacted" as const,
-			summary,
-			messageCount: scBlock.messageCount ?? 0,
-		};
-
 		const now = new Date().toISOString();
 		db.transaction((tx) => {
-			writeEnvelopeBody(tx, messageId, [newBlock], {
+			const msg = fillBody(
+				tx.query.narratorMessages
+					.findFirst({
+						...bodyColumns({ id: true, contentJson: true }),
+						where: and(
+							eq(narratorMessages.id, messageId),
+							eq(narratorMessages.narratorId, narratorId),
+						),
+					})
+					.sync(),
+			);
+			if (!msg) throw new NotFoundError("Message", messageId);
+
+			const blocks = Array.isArray(msg.contentJson) ? msg.contentJson : [];
+			const marker = blocks.find((b) => b?.type === "segment_compact" && b.status === "compacted");
+			if (!marker) throw new ValidationError("Message is not a compacted segment compact message");
+			marker.summary = summary;
+
+			writeEnvelopeBody(tx, messageId, blocks, {
 				allowHistoryRewrite: true,
 				set: {
-					contextCharsJson: measureMessageCharacters("user", [newBlock]),
+					contextCharsJson: measureMessageCharacters("user", blocks),
 					contentText: `[Segment Compact]\n${summary}`,
 				},
 			});

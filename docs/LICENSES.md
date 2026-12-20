@@ -18,9 +18,9 @@ Linux GCC 构建另保守披露运行库与启动代码；`gcc-runtime.txt` 由�
 
 ### 可选 remote-peer 独立组件
 
-`remote-peer` 使用自己的 Go 1.26.1 工具链和 `remote-peer/go.mod` / `go.sum`，不与 remote executor 的版本或 Device RPC 协议混用。NF 主包不包含 peer 可执行文件，普通启动不下载、不启动它；许可页面的登记是独立组件分发披露，**不表示这些 Go/Pion 库已嵌入 NF 主程序，也不表示 WebRTC 原型已接入生产业务**。现有 executor 的 Go 标准库与模块条目保持独立。
+`remote-peer` 使用自己的 Go 1.26.12 工具链和 `remote-peer/go.mod` / `go.sum`，不与 remote executor 的版本或 Device RPC 协议混用。NF 主包不包含 peer 可执行文件，普通启动不下载、不启动它；许可页面的登记是独立组件分发披露，**不表示这些 Go/Pion 库已嵌入 NF 主程序，也不表示 WebRTC 原型已接入生产业务**。现有 executor 的 Go 标准库与模块条目保持独立。
 
-独立 peer Release 必须附带 [remote-peer-LICENSES.txt](../licenses/extra/remote-peer-LICENSES.txt)，并在 manifest 中固定其 size/SHA-256。该文件覆盖全部 23 个锁定模块（含 Pion 间接依赖和 `golang.org/x/*`）、Go 1.26.1 的 LICENSE/PATENTS、标准库自身 vendored 模块、fiat-crypto 以及 `math` 中 Sun fdlibm/Cephes 的原始归属材料。Pion 的 `stun/internal/hmac`、`transport/utils/xor` 含 Go BSD-3-Clause 代码，不能只披露根目录 MIT。仅测试依赖、Pion test-wasm/示例/测试数据、Go 编译工具和未启用的 BoringSSL 不作为六平台 peer 二进制的分发内容。
+独立 peer Release 必须附带 [remote-peer-LICENSES.txt](../licenses/extra/remote-peer-LICENSES.txt)，并在 manifest 中固定其 size/SHA-256。该文件覆盖全部 23 个锁定模块（含 Pion 间接依赖和 `golang.org/x/*`）、Go 1.26.12 的 LICENSE/PATENTS、标准库自身 vendored 模块、fiat-crypto 以及 `math` 中 Sun fdlibm/Cephes 的原始归属材料。Pion 的 `stun/internal/hmac`、`transport/utils/xor` 含 Go BSD-3-Clause 代码，不能只披露根目录 MIT。仅测试依赖、Pion test-wasm/示例/测试数据、Go 编译工具和未启用的 BoringSSL 不作为六平台 peer 二进制的分发内容。
 
 正文由 `remote-peer/internal/licensebundle` 从实际 Go 源目录和锁定 module cache 逐字复制；在 `remote-peer/` 执行 `go run ./internal/licensebundle` 可重现附件。升级依赖后在 `remote-peer/` 执行 `make licenses`：重新生成附件，并把 `entries.json` 中已有 `(remote-peer)` 条目的版本号同步为 `go.mod` 锁定版本；新增或移除模块时脚本拒绝自动处理，需人工审阅许可后补登记（含 `licensebundle` 的 metadata 表）。Dependabot 的 remote-peer Go 升级 PR 由 `.github/workflows/remote-peer-dependabot-licenses.yml` 自动执行同一步骤并推回 PR 分支，随后手动派发 `ci.yml` 与 `remote-peer.yml`（`GITHUB_TOKEN` 的推送不会触发新的 PR 检查）；推送后 Dependabot 不再自动 rebase，需要时评论 `@dependabot recreate`。每段记录模块、版本、上游、源文件与原文 SHA-256；只对字节完全相同的全文作显式映射去重，不合并不同版权人或年份。生成器与测试限制单附件严格小于 64KiB，超限必须先审阅有限拆分，不能放宽上限。
 
@@ -30,7 +30,7 @@ Linux GCC 构建另保守披露运行库与启动代码；`gcc-runtime.txt` 由�
 
 页面覆盖**所有随发布产物分发的第三方组件**（当前约 1280 条），而非仅 `package.json` 里的直接依赖。分组依据是"是否随产物分发"，不是 `dependencies` / `devDependencies` 的位置：
 
-- **`bundled`** — 不在 `node_modules` 里、但被编译进发布产物的组件。**由人工在 `licenses/extra/entries.json` 声明**，协议全文放同目录 `.txt`。完整清单以该文件为准；主要包括：Bun 运行时（含其静态链接的 JavaScriptCore，**LGPL-2**，附带 relink 说明）、`vendor/zstd` 静态二进制（**BSD-3-Clause OR GPL-2.0，已选定 BSD-3**）、静态链接的 musl libc、Go 标准库 + `remote-executor/go.mod` 的模块、`@parcel/watcher` 的 8 个平台原生 `.node`（由 `scripts/download-parcel-watcher.ts` 直接从 npm 下载，**绕过 node_modules，扫描器看不到**），以及 ripgrep、PCRE2、LLVM compiler-rt、MinGW-w64 runtime、purego 等。
+- **`bundled`** — 不在 `node_modules` 里、但被编译进发布产物的组件。**由人工在 `licenses/extra/entries.json` 声明**，协议全文放同目录 `.txt`。完整清单以该文件为准；主要包括：Bun 运行时（含其静态链接的 JavaScriptCore，**LGPL-2**，附带 relink 说明）、`vendor/zstd` 静态二进制（**BSD-3-Clause OR GPL-2.0，已选定 BSD-3**）、静态链接的 musl libc、Go 标准库 + `remote-executor/go.mod` 的模块（远程执行器，以及主程序内嵌的本地执行器）、`@parcel/watcher` 的 8 个平台原生 `.node`（由 `scripts/download-parcel-watcher.ts` 直接从 npm 下载，**绕过 node_modules，扫描器看不到**），以及 ripgrep、PCRE2、LLVM compiler-rt、MinGW-w64 runtime、purego 等。
 - **`runtime`** — 从 `dependencies` 递归可达的包（含 `optionalDependencies`），全部随二进制分发。
 - **`development`** — 仅 `devDependencies` 可达，不分发，列出以求完整。
 

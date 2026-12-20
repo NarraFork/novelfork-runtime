@@ -18,13 +18,14 @@ import {
 	type WorkspacePathFlavor,
 	withDeviceDirectory,
 } from "@shared/workspace-directories";
-import { and, desc, eq, gt, inArray, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, notInArray, or, sql } from "drizzle-orm";
 import { db } from "../db";
 import {
 	aclGrants,
 	apiRequests,
 	backgroundTasks,
 	benchmarkTaskResults,
+	executorSessionCleanups,
 	gatewaySessionMappings,
 	integrationResourceBindings,
 	narratorBlacklistCmds,
@@ -66,11 +67,13 @@ import {
 	measureSummaryCharacters,
 	queueContextCharacterRefresh,
 } from "../lib/context-characters";
+import { withDbRetry } from "../lib/db-resilience";
 import { AppError, NotFoundError, ValidationError } from "../lib/errors";
 import { eventBus } from "../lib/event-bus";
 import { fastModeOverrideFromLegacyInput, legacyFastModeMirror } from "../lib/fast-mode";
 import { hotSafe } from "../lib/hot-safe";
 import { generateId } from "../lib/id";
+import { LOCAL_EXECUTOR_ENDPOINT_ID } from "../lib/local-executor/endpoint";
 import { logger } from "../lib/logger";
 import { resolveNarratorAudiences } from "../lib/narrator-audiences";
 import {
@@ -109,6 +112,7 @@ import {
 	withRuntimePolicyTrait,
 } from "../lib/runtime-policy-trait";
 import {
+	addressableTeamMembersWhere,
 	modelPoolKeyOf,
 	policySourceIdOf,
 	type RuntimeSourceRow,
@@ -158,6 +162,11 @@ import { assertNarratorAccess, type NarratorAccessNeed } from "./narrator-acl";
 import { newEnvelopeColumns } from "./narrator-block-sync";
 import { contentJsonSql, fillBodies } from "./narrator-body-reads";
 import { insertEnvelope, writeEnvelopeBody } from "./narrator-body-writes";
+import { publishCommunicationChanged } from "./narrator-communication/service";
+import {
+	detachCommunicationBeforeDeleteTx,
+	ensureCommunicationNodeTx,
+} from "./narrator-communication/store";
 import { isFormerChapterSessionWithoutDirectory, resolveNarratorSessionCwd } from "./narrator-cwd";
 import { buildSystemInjectionBlock, type SystemInjectionBlock } from "./narrator-injection";
 import { DEFAULT_TOOL_IO_BUDGET, narratorMessageQueries, truncateJson } from "./narrator-messages";
@@ -190,6 +199,7 @@ import { syncNarratorProjectLinksSafely } from "./project-index";
 import { resolveSkillContextForNarrator } from "./skill-service";
 import { specVfsService } from "./spec-vfs-service";
 import { removeUploadDirectoryWithoutMedia } from "./storage-service";
+import { storedTitleSlug } from "./subagent-alias";
 import { defaultTaskBackendForNewSession } from "./task-source";
 import { readTaskBackend } from "./task-source/backend";
 import { assertTeamRemovable, deleteTeamOfNarratorInTransaction } from "./teams/team-records";
@@ -218,6 +228,8 @@ export { narratorPersistence } from "./narrator-persistence";
  * (3000 variables) to stay well within the limit.
  */
 const REFS_INSERT_BATCH = 500;
+/** Bound on the executor-backed terminals one narrator delete stops (each is one shell). */
+const MAX_DELETED_EXECUTOR_TERMINALS = 1_000;
 const MAX_INHERITED_FULL_FORK_REFS = 500;
 
 /**
@@ -548,6 +560,8 @@ export interface CreateNarratorInput {
 }
 
 interface CreateSubagentInput {
+	/** Historical transcript placement only; never a result destination. */
+	historyToolUseId?: string;
 	/** Immutable source Agent row; omitted only for non-tool/legacy creation paths. */
 	originToolCallId?: string;
 	/** Only trusted non-tool creation paths may explicitly declare standalone provenance. */
@@ -1179,17 +1193,41 @@ export async function handleBashCommand(
 	}
 	bashControllers.add(bashAbort);
 
+	let executionStartedAt = streamStartedAt;
 	const progressTimer = setInterval(() => {
 		broadcastToNarrator(narratorId, {
 			type: "tool_progress",
 			narratorId,
 			toolUseId,
-			elapsed: Math.floor((Date.now() - streamStartedAt) / 1000),
+			elapsed: Math.floor((Date.now() - executionStartedAt) / 1000),
 		});
 	}, 5000);
 
 	let result: Awaited<ReturnType<typeof bashTool.execute>>;
 	try {
+		// Direct commands bypass the agent executor: persist the execution boundary
+		// before tool I/O, and use that same timestamp for live and settled views.
+		const [started] = await db
+			.update(narratorToolCalls)
+			.set({
+				executionStartedAt: sql`coalesce(${narratorToolCalls.executionStartedAt}, ${new Date().toISOString()})`,
+			})
+			.where(
+				and(
+					eq(narratorToolCalls.id, toolCallId),
+					eq(narratorToolCalls.narratorId, narratorId),
+					eq(narratorToolCalls.toolUseId, toolUseId),
+				),
+			)
+			.returning({ executionStartedAt: narratorToolCalls.executionStartedAt });
+		if (!started?.executionStartedAt) throw new NotFoundError("Tool call", toolCallId);
+		executionStartedAt = Date.parse(started.executionStartedAt);
+		broadcastToNarrator(narratorId, {
+			type: "tool_executing",
+			narratorId,
+			toolUseId,
+			executionStartedAt,
+		});
 		result = await bashTool.execute(toolInput, {
 			narratorId,
 			cwd,
@@ -1233,7 +1271,7 @@ export async function handleBashCommand(
 	}
 
 	const completedAt = Date.now();
-	const durationMs = completedAt - streamStartedAt;
+	const durationMs = completedAt - executionStartedAt;
 	const status = result.isError ? "fail" : "success";
 	const persistedOutput = encodeToolOutput(result.output, { metadata: result.metadata });
 	const toolResultBlock = {
@@ -1251,7 +1289,7 @@ export async function handleBashCommand(
 			status,
 			errorMessage: result.isError ? result.output : undefined,
 			durationMs,
-			executionStartedAt: streamStartedAt,
+			executionStartedAt,
 			completedAt,
 			onPersist: (tx) => {
 				writeEnvelopeBody(tx, assistantMsgId, [toolUseBlock, toolResultBlock], {
@@ -1677,7 +1715,7 @@ export async function prepareNarratorCreation(
 	}
 
 	// Setup Assistant: a specialized standalone narrator that installs the system
-	// dependencies NarraFork needs (git / rg / dtach). It preinstalls Terminal
+	// dependencies NarraFork needs (git / rg). It preinstalls Terminal
 	// because package managers often want a PTY. Its dependency briefing is
 	// rendered by the caller and passed in as `systemPrompt`; the fallback below
 	// only covers callers that supply none.
@@ -1765,6 +1803,7 @@ export async function prepareNarratorCreation(
 			inheritMode: "fresh",
 			status: "idle",
 			title: input.title ?? null,
+			titleSlug: storedTitleSlug(input.title),
 			createdAt: now,
 			updatedAt: now,
 		},
@@ -1915,11 +1954,14 @@ export function createPreparedNarratorInTransaction(
 	assertCreationProject(executor, creationProjectObservations.get(prepared.row));
 	assertHandleFree(executor, prepared.handleFold);
 	for (const target of admission.target) assertWorkspaceAdmission(target);
-	return executor.insert(narrators).values(prepared.row).returning().get();
+	const narrator = executor.insert(narrators).values(prepared.row).returning().get();
+	ensureCommunicationNodeTx(executor, narrator.id, null);
+	return narrator;
 }
 
 /** Publish non-transactional narrator creation side effects after commit. */
 export function publishNarratorCreated(narrator: typeof narrators.$inferSelect): void {
+	publishCommunicationChanged([narrator.id]);
 	backgroundOccupancyStore.refreshNarrator(narrator.id);
 	logger.info("Narrator created", {
 		id: narrator.id,
@@ -1939,6 +1981,8 @@ export const narratorService = {
 	async create(
 		input: CreateNarratorInput,
 		options?: NarratorSurfaceReadBudget & {
+			/** Internal durable dispatch identity; never supplied by public create input. */
+			reservedId?: string;
 			expectedProject?: CreationProjectObservation;
 			inTransaction?: (
 				tx: NarratorCreationTransaction,
@@ -1947,6 +1991,12 @@ export const narratorService = {
 		},
 	) {
 		const prepared = await prepareNarratorCreation(input, options);
+		if (options?.reservedId) {
+			if (!/^[A-Za-z0-9_-]{21}$/u.test(options.reservedId)) {
+				throw new ValidationError("Invalid reserved narrator ID");
+			}
+			prepared.row.id = options.reservedId;
+		}
 		const insertNarrator = async () => {
 			const target = await narratorCreationWorkspaceTarget(prepared.row, options);
 			preparedWorkspaceAdmissions.set(prepared, {
@@ -2109,10 +2159,10 @@ export const narratorService = {
 			const preloadTools = subagentPreloadTools(input.subagentType, runtimePolicy, parentPolicy);
 			// The delegator is the policy/model source and the controller; the model pool
 			// the child follows the source within is fixed now, from the template.
-			const runtimeRegistration = delegationRegistration(
-				input.parentNarratorId,
-				input.subagentType,
-			);
+			const runtimeRegistration = {
+				...delegationRegistration(input.parentNarratorId, input.subagentType),
+				...(input.historyToolUseId && { historyPlacement: { toolUseId: input.historyToolUseId } }),
+			};
 
 			const creationWorkspace: CreationWorkspace = {
 				contextProjectId: parent.contextProjectId,
@@ -2123,105 +2173,122 @@ export const narratorService = {
 			return withWorkspaceAdmission(creationTarget, async () => {
 				// Legacy initialization is a write: resource admission must accept creation first.
 				const replyContext = await ensureReplyContext(parent.id);
-				const [narrator] = db.transaction((tx) => {
-					assertCreationProject(tx, creationProjectObservations.get(creationWorkspace));
-					assertNarratorSurfaceObservation(
-						parent,
-						tx.query.narrators.findFirst({ where: eq(narrators.id, parent.id) }).sync(),
-						[
-							"runtimeRegistrationJson",
-							"policySourceNarratorId",
-							"cwd",
-							"workspaceContext",
-							"workspaceRevision",
-							"id",
-							"permissionMode",
-							"traits",
-							"relaxedPlan",
-							"reasoningEffort",
-							"taskBackend",
-							"contextProjectId",
-							"defaultDeviceId",
-							"planReflectionAutoApproveOverride",
-							"dangerReflectionOverride",
-							"questionReflectionOverride",
-							"autoContinuationOverride",
-							"behaviorFenceIntervalOverride",
-							"behaviorFenceAttachOverride",
-							"aclRootNarratorId",
-							"ownerUserId",
-						],
-					);
-					assertOrigin?.(tx);
-					return tx
-						.insert(narrators)
-						.values({
-							id,
-							type: "subagent",
-							replyContext,
-							subagentType: input.subagentType,
-							variant: subagentVariant(input.subagentType),
-							traits: subTraits,
-							enabledTools: preloadTools.length > 0 ? preloadTools : undefined,
-							title: input.title ?? null,
-							model: storedModel,
-							systemPrompt: input.systemPrompt ?? null,
-							permissionMode: resolvedPermMode,
-							reasoningEffort: resolvedReasoningEffort,
-							fastModeOverride: "inherit",
-							fastMode: legacyFastModeMirror("inherit"),
-							relaxedPlan: resolvedRelaxedPlan,
-							planReflectionAutoApproveOverride:
-								input.planReflectionAutoApproveOverride ??
-								parent.planReflectionAutoApproveOverride ??
-								"inherit",
-							dangerReflectionOverride: parent.dangerReflectionOverride ?? "inherit",
-							questionReflectionOverride:
-								input.questionReflectionOverride ?? parent.questionReflectionOverride ?? "inherit",
-							autoContinuationOverride: parent.autoContinuationOverride ?? "inherit",
-							behaviorFenceIntervalOverride: parent.behaviorFenceIntervalOverride ?? null,
-							behaviorFenceAttachOverride: parent.behaviorFenceAttachOverride ?? "inherit",
-							// Its session's (D31): the task source reads the root's anyway; the copy keeps
-							// the row from claiming a backend its session does not have.
-							taskBackend: parent.taskBackend,
-							parentNarratorId: input.parentNarratorId,
-							originToolCallId: input.originToolCallId ?? null,
-							subagentOriginKind:
-								input.originToolCallId != null ? "tool" : (input.subagentOriginKind ?? null),
-							cwd: creationWorkspace.cwd,
-							contextProjectId: creationWorkspace.contextProjectId,
-							defaultDeviceId: input.defaultDeviceId ?? parent.defaultDeviceId ?? null,
-							// A subagent is part of its parent's work, so its access is DELEGATED to the
-							// root rather than copied: `acl_root_narrator_id` is the only thing consulted
-							// when deciding who may read or drive it. That is what makes a later sharing
-							// change on the main session reach its subagents — there is nothing to
-							// propagate, because there is no copy. Copying used to be the approach, and
-							// sharing a parent afterwards silently left its subagents unreachable.
-							//
-							// Nested subagents point at the same root, so the chain is never walked on a
-							// decision path.
-							aclRootNarratorId: parent.aclRootNarratorId ?? input.parentNarratorId,
-							runtimeRegistrationJson: runtimeRegistration,
-							policySourceNarratorId: input.parentNarratorId,
-							// Kept because "whose work is this" is still read for listings, attribution
-							// and user deletion — it just no longer decides access.
-							ownerUserId: parent.ownerUserId,
-							// Frozen at their strictest values ON PURPOSE, not copied from the parent.
-							// Delegation means these are never consulted, and a copy that cannot follow
-							// the root is a trap: any future code path that reads them instead of the
-							// judged row would get a stale snapshot that may be WIDER than the root.
-							// Pinning them here makes such a mistake fail closed instead of leaking.
-							visibility: "private",
-							writeAudience: "owner",
-							inheritMode: "fresh",
-							status: "working",
-							createdAt: now,
-							updatedAt: now,
-						})
-						.returning()
-						.all();
-				});
+				// IMMEDIATE + retry: this section reads (parent, origin, project) before it inserts.
+				// Deferred, the insert has to upgrade a read snapshot, which SQLite refuses at once
+				// ("database is locked") when a worker connection committed in between — parallel
+				// Agent calls made that routine. The id is fixed above, so a retry is the same row.
+				const [narrator] = await withDbRetry(
+					async () =>
+						db.transaction(
+							(tx) => {
+								assertCreationProject(tx, creationProjectObservations.get(creationWorkspace));
+								assertNarratorSurfaceObservation(
+									parent,
+									tx.query.narrators.findFirst({ where: eq(narrators.id, parent.id) }).sync(),
+									[
+										"runtimeRegistrationJson",
+										"policySourceNarratorId",
+										"cwd",
+										"workspaceContext",
+										"workspaceRevision",
+										"id",
+										"permissionMode",
+										"traits",
+										"relaxedPlan",
+										"reasoningEffort",
+										"taskBackend",
+										"contextProjectId",
+										"defaultDeviceId",
+										"planReflectionAutoApproveOverride",
+										"dangerReflectionOverride",
+										"questionReflectionOverride",
+										"autoContinuationOverride",
+										"behaviorFenceIntervalOverride",
+										"behaviorFenceAttachOverride",
+										"aclRootNarratorId",
+										"ownerUserId",
+									],
+								);
+								assertOrigin?.(tx);
+								const created = tx
+									.insert(narrators)
+									.values({
+										id,
+										type: "subagent",
+										replyContext,
+										subagentType: input.subagentType,
+										variant: subagentVariant(input.subagentType),
+										traits: subTraits,
+										enabledTools: preloadTools.length > 0 ? preloadTools : undefined,
+										title: input.title ?? null,
+										titleSlug: storedTitleSlug(input.title),
+										model: storedModel,
+										systemPrompt: input.systemPrompt ?? null,
+										permissionMode: resolvedPermMode,
+										reasoningEffort: resolvedReasoningEffort,
+										fastModeOverride: "inherit",
+										fastMode: legacyFastModeMirror("inherit"),
+										relaxedPlan: resolvedRelaxedPlan,
+										planReflectionAutoApproveOverride:
+											input.planReflectionAutoApproveOverride ??
+											parent.planReflectionAutoApproveOverride ??
+											"inherit",
+										dangerReflectionOverride: parent.dangerReflectionOverride ?? "inherit",
+										questionReflectionOverride:
+											input.questionReflectionOverride ??
+											parent.questionReflectionOverride ??
+											"inherit",
+										autoContinuationOverride: parent.autoContinuationOverride ?? "inherit",
+										behaviorFenceIntervalOverride: parent.behaviorFenceIntervalOverride ?? null,
+										behaviorFenceAttachOverride: parent.behaviorFenceAttachOverride ?? "inherit",
+										// Its session's (D31): the task source reads the root's anyway; the copy keeps
+										// the row from claiming a backend its session does not have.
+										taskBackend: parent.taskBackend,
+										parentNarratorId: input.parentNarratorId,
+										originToolCallId: input.originToolCallId ?? null,
+										subagentOriginKind:
+											input.originToolCallId != null ? "tool" : (input.subagentOriginKind ?? null),
+										cwd: creationWorkspace.cwd,
+										contextProjectId: creationWorkspace.contextProjectId,
+										defaultDeviceId: input.defaultDeviceId ?? parent.defaultDeviceId ?? null,
+										// A subagent is part of its parent's work, so its access is DELEGATED to the
+										// root rather than copied: `acl_root_narrator_id` is the only thing consulted
+										// when deciding who may read or drive it. That is what makes a later sharing
+										// change on the main session reach its subagents — there is nothing to
+										// propagate, because there is no copy. Copying used to be the approach, and
+										// sharing a parent afterwards silently left its subagents unreachable.
+										//
+										// Nested subagents point at the same root, so the chain is never walked on a
+										// decision path.
+										aclRootNarratorId: parent.aclRootNarratorId ?? input.parentNarratorId,
+										runtimeRegistrationJson: runtimeRegistration,
+										policySourceNarratorId: input.parentNarratorId,
+										// Kept because "whose work is this" is still read for listings, attribution
+										// and user deletion — it just no longer decides access.
+										ownerUserId: parent.ownerUserId,
+										// Frozen at their strictest values ON PURPOSE, not copied from the parent.
+										// Delegation means these are never consulted, and a copy that cannot follow
+										// the root is a trap: any future code path that reads them instead of the
+										// judged row would get a stale snapshot that may be WIDER than the root.
+										// Pinning them here makes such a mistake fail closed instead of leaking.
+										visibility: "private",
+										writeAudience: "owner",
+										inheritMode: "fresh",
+										status: "working",
+										createdAt: now,
+										updatedAt: now,
+									})
+									.returning()
+									.all();
+								ensureCommunicationNodeTx(tx, id, input.parentNarratorId);
+								return created;
+							},
+							{ behavior: "immediate" },
+						),
+					{ label: "narrator.createSubagent", maxRetries: 5 },
+				);
 
+				publishCommunicationChanged([id, input.parentNarratorId]);
 				backgroundOccupancyStore.refreshNarrator(id);
 				// A nested helper's permission and reflection frames also reach its root's page.
 				rememberNestedSubagentRoot(narrator);
@@ -2279,10 +2346,11 @@ export const narratorService = {
 	},
 
 	/**
-	 * Every team member's selector handles, for explicit Send/Await/ContextAsk
-	 * selector resolution and the TeamStatus bash scope. The membership is unbounded
-	 * on purpose — dropping a member would resolve a selector wrongly — but each row
-	 * is not: only `id`/`title`/`traits` are read, which is all
+	 * Addressable team members' selector handles, for explicit Send/Await/Watch
+	 * selector resolution and the TeamStatus bash scope. Archived members are
+	 * omitted: they are finished and no longer part of the team the caller can
+	 * address, so a selector must not land on them. Idle, working and waiting
+	 * members stay. Each row is only `id`/`title`/`traits`, which is all
 	 * `subagentMatchesSelector` and `agentLabelFromNarrator` look at. Callers re-read
 	 * the one matched target with `getById`. Reading full rows here pulled every
 	 * member's `systemPrompt`/`contextSummary` and blew the query result budget on
@@ -2312,7 +2380,7 @@ export const narratorService = {
 					.from(narrators)
 					.where(
 						and(
-							teamMembersWhere(rootId),
+							addressableTeamMembersWhere(rootId),
 							cursor
 								? or(
 										sql`${narrators.createdAt} > ${cursor.createdAt}`,
@@ -2475,6 +2543,8 @@ export const narratorService = {
 			commandText?: string | null;
 			createdBy?: string | null;
 			origin?: MessageOriginOptions;
+			/** Commit the initial assignment with its one real recipient message. */
+			messageTask?: { senderId: string; text: string };
 			/** Agent dispatches have an author but are not Send deliveries/receipts. */
 			sender?: AgentMessageSender;
 			delivery?: import("./agent-message-delivery").AgentMessageDelivery;
@@ -2538,10 +2608,16 @@ export const narratorService = {
 			{
 				parentToolUseId,
 				messageId: delivery?.recipientMessageId,
+				messageTask: options?.messageTask,
 				mailboxClaim: options?.mailboxClaim ?? delivery?.mailboxClaim,
 				composerDocument: options?.composerDocument,
 			},
 		);
+		if (options?.messageTask) {
+			const { notifyAgentInboxChanged } = await import("./agent-runtime/inbox");
+			notifyAgentInboxChanged(narratorId);
+			notifyAgentInboxChanged(options.messageTask.senderId);
+		}
 		// See (2) above: withheld here rather than in the shared entry point, so the
 		// row's `created_by` survives as audit data while the rendered author does not
 		// claim a human wrote it.
@@ -2741,6 +2817,9 @@ export const narratorService = {
 			existsSync(resolve(getUploadsDir(), narratorId, "media")) ||
 			(await hasSharedOwnedImageMessages(narratorId));
 
+		// Shells in executor sessions outlive the terminal rows deleted below: their stop is
+		// recorded in the same transaction and delivered after it (as a terminal close does).
+		let stoppedSessions: { terminalId: string; endpoint: string; sessionId: string }[] = [];
 		const bindingTransition = db.transaction((tx) => {
 			const currentChildren = tx.query.narrators
 				.findMany({
@@ -2772,6 +2851,27 @@ export const narratorService = {
 				narratorId,
 			);
 			tx.delete(terminalViewState).where(eq(terminalViewState.narratorId, narratorId)).run();
+			stoppedSessions = tx
+				.select({
+					terminalId: terminals.id,
+					deviceId: terminals.deviceId,
+					sessionId: terminals.executorSessionId,
+				})
+				.from(terminals)
+				.where(and(eq(terminals.narratorId, narratorId), isNotNull(terminals.executorSessionId)))
+				.limit(MAX_DELETED_EXECUTOR_TERMINALS)
+				.all()
+				.map((row) => ({
+					terminalId: row.terminalId,
+					endpoint: row.deviceId ?? LOCAL_EXECUTOR_ENDPOINT_ID,
+					sessionId: row.sessionId as string,
+				}));
+			const createdAt = new Date().toISOString();
+			for (const stop of stoppedSessions)
+				tx.insert(executorSessionCleanups)
+					.values({ deviceId: stop.endpoint, sessionId: stop.sessionId, createdAt })
+					.onConflictDoNothing()
+					.run();
 			tx.delete(terminals).where(eq(terminals.narratorId, narratorId)).run();
 			tx.delete(narratorBufferedMessages)
 				.where(eq(narratorBufferedMessages.narratorId, narratorId))
@@ -2894,9 +2994,11 @@ export const narratorService = {
 				.run();
 			// The team row restricts the narrator delete; its finished items and events cascade.
 			deleteTeamOfNarratorInTransaction(tx, narratorId);
+			detachCommunicationBeforeDeleteTx(tx, narratorId);
 			tx.delete(narrators).where(eq(narrators.id, narratorId)).run();
 			return transition;
 		});
+		publishCommunicationChanged([narratorId]);
 		backgroundOccupancyStore.removeNarrators([narratorId]);
 		backgroundOccupancyStore.refreshNarrators(survivingForks.map((child) => child.id));
 		// FK cascades remove durable questions without emitting their own lifecycle frames.
@@ -2904,6 +3006,12 @@ export const narratorService = {
 		// Rows that only name the narrator (no FK), such as outline task claims, are let go by
 		// their owners' listeners.
 		eventBus.emit({ type: "narrator:deleted", narratorId, title });
+		if (stoppedSessions.length) {
+			const { terminalService } = await import("./terminal-service");
+			const { stopExecutorSession } = await import("./executor-session-cleanup");
+			await terminalService.releaseDeletedTerminals(stoppedSessions.map((stop) => stop.terminalId));
+			for (const stop of stoppedSessions) await stopExecutorSession(stop.endpoint, stop.sessionId);
+		}
 		if (bindingTransition) {
 			await integrationResourceBindingService.recordTransitionAudit(
 				"resource_binding.delete",
@@ -2913,6 +3021,14 @@ export const narratorService = {
 
 		await removeTabFromAllUsers("narrator", narratorId).catch((err) => {
 			logger.warn("Failed to clean up recent tabs after narrator delete", {
+				narratorId,
+				error: err instanceof Error ? err.message : String(err),
+			});
+		});
+		// A coordinator's delete took its team with it: a pinned team tab goes too. One indexed
+		// read of `(type, entity_id)`, empty for every narrator that never led a team.
+		await removeTabFromAllUsers("team", narratorId).catch((err) => {
+			logger.warn("Failed to clean up team tabs after narrator delete", {
 				narratorId,
 				error: err instanceof Error ? err.message : String(err),
 			});
@@ -3049,12 +3165,14 @@ export const narratorService = {
 								inheritMode: "full",
 								status: "idle",
 								title: opts?.title ?? null,
+								titleSlug: storedTitleSlug(opts?.title),
 								createdAt: now,
 								updatedAt: now,
 							})
 							.returning()
 							.get();
 
+						ensureCommunicationNodeTx(tx, id, null);
 						copyForkAccessAndRules(tx, parentNarratorId, id);
 
 						// Re-read selected refs in this synchronous transaction. A compact can
@@ -3294,6 +3412,7 @@ export const narratorService = {
 								contextToolsChars: inheritMode === "full" ? parent.contextToolsChars : 0,
 								status: "idle",
 								title: opts?.title ?? null,
+								titleSlug: storedTitleSlug(opts?.title),
 								createdAt: now,
 								updatedAt: now,
 							})
@@ -3553,6 +3672,7 @@ export const narratorService = {
 								.run();
 						}
 
+						ensureCommunicationNodeTx(tx, id, null);
 						copyForkAccessAndRules(tx, parentNarratorId, id);
 
 						const finalNarrator = tx.query.narrators
@@ -3807,6 +3927,8 @@ export const narratorService = {
 	getCompactSummary: narratorMessageQueries.getCompactSummary.bind(narratorMessageQueries),
 	readCompactSummaryDetail:
 		narratorMessageQueries.readCompactSummaryDetail.bind(narratorMessageQueries),
+	readSegmentCompactSummaryDetail:
+		narratorMessageQueries.readSegmentCompactSummaryDetail.bind(narratorMessageQueries),
 	deleteCompactMessage: narratorMessageQueries.deleteCompactMessage.bind(narratorMessageQueries),
 	deleteMessage: narratorMessageQueries.deleteMessage.bind(narratorMessageQueries),
 	deleteEmptyRetryPlaceholder:

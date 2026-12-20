@@ -1,3 +1,4 @@
+import { readQuery } from "../db/worker-read";
 /**
  * Unified backend i18n module.
  *
@@ -650,7 +651,7 @@ Retry with complete, valid JSON containing all required parameters. If a large i
 	"sidecar.bgAgentEntry": {
 		en: `[System] Background agent "{title}" (ID: {id}) {status}.
 Result preview: {preview}
-Use Watch({ type: "agent", id: "{id}" }) to retrieve the saved result, or Send({ id: "{id}", message }) to continue.`,
+Use Send({ id: "{id}", message }) to continue.`,
 	},
 	"sidecar.bgBashEntry": {
 		en: `[System] Background bash "{title}" (ID: {id}) {status}.
@@ -795,10 +796,13 @@ function loadUserPreferenceQueryDependencies() {
  */
 export async function getUserLanguage(userId: string): Promise<Locale> {
 	const { db, eq, userPreferences } = await loadUserPreferenceQueryDependencies();
-	const pref = await db.query.userPreferences.findFirst({
-		where: eq(userPreferences.userId, userId),
-		columns: { language: true },
-	});
+	const pref = await readQuery(
+		db.query.userPreferences.findFirst({
+			where: eq(userPreferences.userId, userId),
+			columns: { language: true },
+		}),
+		{ executionPolicy: "worker-required" },
+	);
 	return normalizeLocale(pref?.language);
 }
 
@@ -807,10 +811,13 @@ export async function getUserLanguage(userId: string): Promise<Locale> {
  */
 export async function getUserReplyInLanguage(userId: string): Promise<boolean> {
 	const { db, eq, userPreferences } = await loadUserPreferenceQueryDependencies();
-	const pref = await db.query.userPreferences.findFirst({
-		where: eq(userPreferences.userId, userId),
-		columns: { replyInUserLanguage: true },
-	});
+	const pref = await readQuery(
+		db.query.userPreferences.findFirst({
+			where: eq(userPreferences.userId, userId),
+			columns: { replyInUserLanguage: true },
+		}),
+		{ executionPolicy: "worker-required" },
+	);
 	return pref?.replyInUserLanguage ?? true;
 }
 

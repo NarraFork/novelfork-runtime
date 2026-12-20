@@ -20,8 +20,9 @@
  * - 不导出的会话附属表（如 `outline_spec_imports`）：覆盖会话改了 task_backend 时删掉它的行，清空会话时一起清；
  * - 被吞内容排查的两张表（`outline_spec_loss_findings` / `outline_spec_loss_scans`，12c）也不导出：
  *   说的是本机 spec 修订的事（spec 表不导出），覆盖会话不动它们，清空会话时一起清；
- * - team 的三张表（`project_teams` / `team_work_items` / `team_work_events`）不导出：它们记的是
- *   本机的 git 分支和 worktree。导入后会话的 `team` trait 以本机有没有 team 行为准
+ * - team 的五张表（`project_teams` / `team_work_items` / `team_work_item_dependencies` /
+ *   `team_work_events` / `team_path_locks`）不导出：它们记的是
+ *   本机的 git 分支、worktree 和独占路径的持有者。导入后会话的 `team` trait 以本机有没有 team 行为准
  *   （`reconcileImportedTeamTraits`）；清空会话时先删 team 表（team 行 RESTRICT 会话删除）；
  * - 改完跑 `bun test --isolate server/services/__tests__/data-portability*.test.ts`。
  * 详见 docs/DATA_PORTABILITY.md。
@@ -41,6 +42,7 @@ import { BundleError, bundleCatalogError } from "@server/lib/credential-transfer
 import type { CredentialTransferData } from "@server/lib/credential-transfer/kinds";
 import { AppError, catalogError } from "@server/lib/errors";
 import { invalidateGitIdentityCache } from "@server/lib/git-identity";
+import { generateId } from "@server/lib/id";
 import { logger } from "@server/lib/logger";
 import { exportModelCatalogSettings, importModelCatalogSettings } from "@server/lib/model-catalog";
 import { getProviderKeyStore } from "@server/lib/provider-keys";
@@ -54,10 +56,17 @@ import {
 	sealProviderTransferItems,
 	withoutKeys,
 } from "@server/services/data-portability-keys";
+import type { NarratorPrincipal } from "@server/services/narrator-acl";
+import {
+	communicationWritePredicate,
+	currentCommunicationPrincipalTx,
+} from "@server/services/narrator-communication/access";
 import { resetSpecImportStateCache } from "@server/services/outline/spec-import/state";
 import { invalidateTaskBackend } from "@server/services/task-source/backend";
 import { forgetTeamSessions } from "@server/services/teams/team-session-memo";
 import { addImportedRequestsToUsageDaily } from "@server/services/usage-daily";
+import type { CommunicationImportReport } from "@shared/narrator-communication";
+import { COMMUNICATION_LIMITS } from "@shared/narrator-communication";
 import { identifyService } from "@shared/sourcing/identify";
 import {
 	MAX_IMPORT_BYTES,
@@ -66,7 +75,11 @@ import {
 	MAX_SNAPSHOT_UNCOMPRESSED_BYTES,
 } from "@shared/storage-transfer";
 import archiver from "archiver";
-import { sqlite } from "../db";
+import { db, sqlite } from "../db";
+import {
+	backfillNarratorAliasSelectors,
+	recomputeNarratorAliasSelectors,
+} from "../db/alias-selector-backfill";
 import { getDbPath } from "../db/connection";
 import { buildSnapshotInSubprocess } from "../db/snapshot-build";
 import { SNAPSHOT_TABLES } from "../db/snapshot-protocol";
@@ -748,6 +761,25 @@ export interface ImportOptions {
 	include?: Partial<TransferSelection>;
 	/** Opens the archive's sealed provider keys; required when it has them and providers are imported. */
 	passphrase?: string;
+	/** Authenticated server-side caller, never an archive/request-body claim. Missing identity denies links. */
+	importingUserId?: string;
+}
+
+export type CommunicationImportResult = CommunicationImportReport;
+
+function emptyCommunicationImportResult(): CommunicationImportResult {
+	return {
+		nodesInserted: 0,
+		nodesPreserved: 0,
+		parentsDetachedMissingEndpoints: 0,
+		parentsDetachedUnauthorized: 0,
+		peersRestored: 0,
+		peersSkipped: 0,
+		peersMissingEndpoints: 0,
+		peersUnauthorized: 0,
+		peersInvalid: 0,
+		peersAlreadyPresent: 0,
+	};
 }
 
 export interface ImportResult {
@@ -763,6 +795,8 @@ export interface ImportResult {
 	keysImported: number;
 	/** Sealed keys that could not be written to the key store; see the server log. */
 	keysFailed: number;
+	/** Explicit link restoration/skipping report; archive relations are not portable ACL grants. */
+	communication: CommunicationImportResult;
 }
 
 function changesOf(run: { changes?: number }): number {
@@ -779,6 +813,9 @@ function tableColumns(schema: string, table: string): string[] {
 /** 导出包携带的表；其余表（projects/users/…）在目标库的存在性无法由导入保证。 */
 const IMPORTED_TABLES = [
 	"narrators",
+	"narrator_communication_nodes",
+	"narrator_communication_peers",
+	"agent_message_tasks",
 	"narrator_messages",
 	"narrator_message_refs",
 	"narrator_tool_calls",
@@ -1053,6 +1090,224 @@ function copyTable(
 	);
 }
 
+/** Hard import budgets, separate from the much smaller topology display budgets. */
+const MAX_COMMUNICATION_IMPORT_NODES = 10_000;
+const MAX_COMMUNICATION_IMPORT_PEERS = 20_000;
+
+function invalidCommunicationImport(): never {
+	throw new AppError(
+		"Import contains an invalid communication forest (cycle, missing node, version or depth)",
+		400,
+		"IMPORT_COMMUNICATION_INVALID",
+	);
+}
+
+function resolveCommunicationImportPrincipal(userId: string | undefined): NarratorPrincipal | null {
+	if (!userId) return null;
+	try {
+		// Drizzle shares sqlite's active transaction. Never use the role cached at preview time.
+		return currentCommunicationPrincipalTx(db, userId);
+	} catch (error) {
+		// A deleted caller fails closed; operational/SQL failures still roll back the import.
+		if (!(error instanceof AppError) || ![403, 404].includes(error.statusCode)) throw error;
+		return null;
+	}
+}
+
+/** Unlike single-narrator history, tasks can add work to another narrator's context. Restore
+ * only when both endpoints were imported and are writable; never enqueue an inbox message.
+ * Existing receipts win. An exactly matching open task can learn its missing receipt once. */
+function copyMessageTasks(attachName: string, mapping: string): void {
+	if (!tableColumns(attachName, "agent_message_tasks").length) return; // Pre-task archive.
+	const columns = "source_inbox_id, sender_id, recipient_id, text, created_at, receipt_inbox_id";
+	sqlite.run(`INSERT OR IGNORE INTO main.agent_message_tasks (${columns})
+		SELECT ${columns} FROM ${attachName}.agent_message_tasks
+		WHERE sender_id COLLATE BINARY IN (SELECT narrator_id FROM temp.${mapping} WHERE can_write = 1)
+		  AND recipient_id COLLATE BINARY IN (SELECT narrator_id FROM temp.${mapping} WHERE can_write = 1)
+		ON CONFLICT(source_inbox_id) DO UPDATE SET receipt_inbox_id = excluded.receipt_inbox_id
+		WHERE agent_message_tasks.receipt_inbox_id IS NULL AND excluded.receipt_inbox_id IS NOT NULL
+		  AND agent_message_tasks.sender_id = excluded.sender_id
+		  AND agent_message_tasks.recipient_id = excluded.recipient_id
+		  AND agent_message_tasks.created_at = excluded.created_at AND agent_message_tasks.text = excluded.text
+		  AND NOT EXISTS (SELECT 1 FROM main.agent_message_tasks used WHERE used.receipt_inbox_id = excluded.receipt_inbox_id)`);
+}
+
+/**
+ * Runs on the same connection and inside the session import transaction. Only successfully
+ * imported sessions are mapped: a coincidentally existing/skipped target id is NOT an endpoint.
+ * Existing nodes are insert-only, including explicit NULL splits. Old archives create roots,
+ * never reconstructing a relationship from historical parent/controller/ACL columns.
+ */
+function restoreImportedCommunication(
+	attachName: string,
+	excludedNarrators: string[],
+	principal: NarratorPrincipal | null,
+): CommunicationImportResult {
+	const report = emptyCommunicationImportResult();
+	const mapping = `${attachName}_communication_map`;
+	const candidates = `${attachName}_communication_peers`;
+	const count = (from: string, where = "1 = 1") =>
+		Number(
+			(sqlite.prepare(`SELECT COUNT(*) AS n FROM ${from} WHERE ${where}`).get() as { n: number }).n,
+		);
+	const enforceBudget = (from: string, limit: number) => {
+		if (count(`(SELECT 1 FROM ${from} LIMIT ${limit + 1})`) > limit) {
+			throw new AppError(
+				"Communication import exceeds the bounded node or peer budget",
+				413,
+				"IMPORT_COMMUNICATION_TOO_LARGE",
+			);
+		}
+	};
+
+	sqlite.run(`CREATE TEMP TABLE ${mapping} (
+		narrator_id TEXT PRIMARY KEY, new_node INTEGER NOT NULL,
+		can_write INTEGER NOT NULL DEFAULT 0, source_node INTEGER NOT NULL DEFAULT 0
+	)`);
+	try {
+		const { groups, params } = chunkedInLists(excludedNarrators);
+		const excluded = groups.map((group) => `i.id NOT IN ${group}`).join(" AND ");
+		sqlite.run(
+			`INSERT OR IGNORE INTO temp.${mapping} (narrator_id, new_node)
+			 SELECT DISTINCT i.id, NOT EXISTS (SELECT 1 FROM main.narrator_communication_nodes n WHERE n.narrator_id = i.id)
+			 FROM ${attachName}.narrators i JOIN main.narrators n ON n.id = i.id
+			 ${excluded ? `WHERE ${excluded}` : ""} LIMIT ${MAX_COMMUNICATION_IMPORT_NODES + 1}`,
+			params,
+		);
+		enforceBudget(`temp.${mapping}`, MAX_COMMUNICATION_IMPORT_NODES);
+
+		if (principal) {
+			const writable = communicationWritePredicate("n", principal);
+			sqlite.run(
+				`UPDATE temp.${mapping} SET can_write = EXISTS (
+				 SELECT 1 FROM main.narrators n WHERE n.id = ${mapping}.narrator_id AND (${writable.sql})
+				)`,
+				writable.params,
+			);
+		}
+
+		copyMessageTasks(attachName, mapping);
+		const nodeColumns = tableColumns(attachName, "narrator_communication_nodes");
+		const hasNodes = nodeColumns.length > 0;
+		if (hasNodes) {
+			if (!nodeColumns.includes("narrator_id") || !nodeColumns.includes("parent_narrator_id")) {
+				invalidCommunicationImport();
+			}
+			enforceBudget(`${attachName}.narrator_communication_nodes`, MAX_COMMUNICATION_IMPORT_NODES);
+			sqlite.run(`UPDATE temp.${mapping} SET source_node = 1 WHERE narrator_id IN (
+			 SELECT narrator_id FROM ${attachName}.narrator_communication_nodes)`);
+		}
+		const original = nodeColumns.includes("original_parent_narrator_id")
+			? "i.original_parent_narrator_id"
+			: "NULL";
+		const version = nodeColumns.includes("version") ? "i.version" : "1";
+		if (
+			hasNodes &&
+			sqlite
+				.prepare(`SELECT 1 FROM ${attachName}.narrator_communication_nodes i
+				 JOIN temp.${mapping} m ON m.narrator_id = i.narrator_id AND m.new_node = 1
+				 GROUP BY i.narrator_id HAVING COUNT(*) > 1 OR
+				 MAX(typeof(${version}) <> 'integer' OR ${version} < 1 OR
+				 (i.parent_narrator_id IS NOT NULL AND typeof(i.parent_narrator_id) <> 'text') OR
+				 (${original} IS NOT NULL AND typeof(${original}) <> 'text') OR
+				 i.parent_narrator_id = i.narrator_id OR ${original} = i.narrator_id) = 1 LIMIT 1`)
+				.get()
+		) {
+			invalidCommunicationImport();
+		}
+
+		report.nodesPreserved = count(`temp.${mapping}`, "new_node = 0");
+		const source = hasNodes
+			? `LEFT JOIN ${attachName}.narrator_communication_nodes i ON i.narrator_id = m.narrator_id
+			 LEFT JOIN temp.${mapping} p ON p.narrator_id = i.parent_narrator_id
+			 LEFT JOIN temp.${mapping} o ON o.narrator_id = ${original}`
+			: "";
+		if (hasNodes) {
+			report.parentsDetachedMissingEndpoints = count(
+				`temp.${mapping} m ${source}`,
+				"m.new_node = 1 AND i.parent_narrator_id IS NOT NULL AND (p.narrator_id IS NULL OR p.source_node = 0)",
+			);
+			report.parentsDetachedUnauthorized = count(
+				`temp.${mapping} m ${source}`,
+				"m.new_node = 1 AND p.source_node = 1 AND NOT (m.can_write AND p.can_write)",
+			);
+		}
+		report.nodesInserted = changesOf(
+			sqlite.run(`INSERT INTO main.narrator_communication_nodes
+			 (narrator_id, parent_narrator_id, original_parent_narrator_id, version)
+			 SELECT m.narrator_id,
+			 ${hasNodes ? "CASE WHEN m.can_write AND p.can_write AND p.source_node THEN i.parent_narrator_id ELSE NULL END" : "NULL"},
+			 ${hasNodes ? `CASE WHEN m.can_write AND o.can_write THEN ${original} ELSE NULL END` : "NULL"},
+			 ${hasNodes ? `COALESCE(${version}, 1)` : "1"}
+			 FROM temp.${mapping} m ${source} WHERE m.new_node = 1`),
+		);
+
+		// At most sixteen indexed ancestor steps per new node. Cycles, broken retained
+		// ancestor chains and a seventeenth node all fail the whole session transaction.
+		if (
+			sqlite
+				.prepare(`WITH RECURSIVE paths(id, parent, depth) AS (
+				 SELECT n.narrator_id, n.parent_narrator_id, 1
+				 FROM main.narrator_communication_nodes n JOIN temp.${mapping} m
+				 ON m.narrator_id = n.narrator_id WHERE m.new_node = 1
+				 UNION ALL SELECT n.narrator_id, n.parent_narrator_id, p.depth + 1
+				 FROM paths p JOIN main.narrator_communication_nodes n ON n.narrator_id = p.parent
+				 WHERE p.depth < ${COMMUNICATION_LIMITS.maxDepth}
+			 ) SELECT 1 FROM paths p WHERE p.parent IS NOT NULL AND (
+				 p.depth >= ${COMMUNICATION_LIMITS.maxDepth} OR NOT EXISTS (
+				 SELECT 1 FROM main.narrator_communication_nodes n WHERE n.narrator_id = p.parent)) LIMIT 1`)
+				.get()
+		) {
+			invalidCommunicationImport();
+		}
+
+		const peerColumns = tableColumns(attachName, "narrator_communication_peers");
+		if (peerColumns.length === 0) return report;
+		const peerTable = `${attachName}.narrator_communication_peers`;
+		enforceBudget(peerTable, MAX_COMMUNICATION_IMPORT_PEERS);
+		const total = count(peerTable);
+		if (
+			!["endpoint_lo", "endpoint_hi", "source", "created_at"].every((c) => peerColumns.includes(c))
+		) {
+			report.peersSkipped = report.peersInvalid = total;
+			return report;
+		}
+		const optional = (name: string) => (peerColumns.includes(name) ? `i.${name}` : "NULL");
+		// The archive can even define a column named rowid; use a local, numeric ordinal.
+		sqlite.run(`CREATE TEMP TABLE ${candidates} AS SELECT ROW_NUMBER() OVER () AS local_ordinal,
+		 i.endpoint_lo, i.endpoint_hi, i.source, i.created_at,
+		 ${optional("admission_id")} AS admission_id, ${optional("message_id")} AS message_id,
+		 CASE WHEN typeof(i.endpoint_lo) <> 'text' OR typeof(i.endpoint_hi) <> 'text'
+		 OR i.endpoint_lo >= i.endpoint_hi OR i.source NOT IN ('manual', 'admission')
+		 OR i.source IS NULL OR typeof(i.created_at) <> 'text' THEN 'invalid'
+		 WHEN lo.narrator_id IS NULL OR hi.narrator_id IS NULL THEN 'missing'
+		 WHEN NOT (lo.can_write AND hi.can_write) THEN 'unauthorized' ELSE 'eligible' END AS reason
+		 FROM ${peerTable} i
+		 LEFT JOIN temp.${mapping} lo ON lo.narrator_id = i.endpoint_lo
+		 LEFT JOIN temp.${mapping} hi ON hi.narrator_id = i.endpoint_hi`);
+		report.peersMissingEndpoints = count(`temp.${candidates}`, "reason = 'missing'");
+		report.peersUnauthorized = count(`temp.${candidates}`, "reason = 'unauthorized'");
+		report.peersInvalid = count(`temp.${candidates}`, "reason = 'invalid'");
+		report.peersRestored = changesOf(
+			sqlite.run(
+				`INSERT OR IGNORE INTO main.narrator_communication_peers
+				 (id, endpoint_lo, endpoint_hi, created_by, source, admission_id, message_id, created_at)
+				 SELECT ? || '_' || local_ordinal, endpoint_lo, endpoint_hi, ?, source, admission_id, message_id, created_at
+				 FROM temp.${candidates} WHERE reason = 'eligible'`,
+				// Never reuse a source relation ID for an imported peer.
+				[generateId(), principal?.userId ?? null],
+			),
+		);
+		report.peersAlreadyPresent =
+			count(`temp.${candidates}`, "reason = 'eligible'") - report.peersRestored;
+		report.peersSkipped = total - report.peersRestored;
+		return report;
+	} finally {
+		sqlite.run(`DROP TABLE IF EXISTS temp.${candidates}`);
+		sqlite.run(`DROP TABLE temp.${mapping}`);
+	}
+}
+
 /**
  * 按预览 token 执行导入：全程用 SQLite 原生 SQL 合并。
  *
@@ -1073,6 +1328,7 @@ export async function applyImport(token: string, options: ImportOptions): Promis
 		providersRenamed: 0,
 		keysImported: 0,
 		keysFailed: 0,
+		communication: emptyCommunicationImportResult(),
 	};
 
 	await access(preview.snapshotPath).catch(() => {
@@ -1132,6 +1388,7 @@ export async function applyImport(token: string, options: ImportOptions): Promis
 				providersRenamed: 0,
 				keysImported: 0,
 				keysFailed: 0,
+				communication: emptyCommunicationImportResult(),
 			};
 			// 批内互相引用（会话父子、消息↔引用）无法靠行序满足，统一延到提交时校验：
 			// 提交仍失败就整批回滚，主库不会被改坏。
@@ -1168,7 +1425,25 @@ export async function applyImport(token: string, options: ImportOptions): Promis
 
 			const rejected: string[] = [];
 			const skipped: string[] = [];
+			const touchedNarratorIds: string[] = [];
+			const principal = include.sessions
+				? resolveCommunicationImportPrincipal(options.importingUserId)
+				: null;
 			if (include.sessions) {
+				const writable =
+					principal && !principal.isAdmin ? communicationWritePredicate("n", principal) : null;
+				// Evaluate all colliding rows against the original ACL; an earlier overwrite must
+				// not change the ACL root used to authorize a later subagent overwrite.
+				const writableBeforeImport = writable
+					? new Set(
+							(
+								sqlite
+									.prepare(`SELECT n.id FROM main.narrators n
+									 WHERE n.id IN (SELECT id FROM ${attachName}.narrators) AND (${writable.sql})`)
+									.all(...writable.params) as Array<{ id: string }>
+							).map(({ id }) => id),
+						)
+					: null;
 				const existing = new Set(
 					(sqlite.prepare(`SELECT id FROM main.narrators`).all() as Array<{ id: string }>).map(
 						(row) => row.id,
@@ -1184,12 +1459,17 @@ export async function applyImport(token: string, options: ImportOptions): Promis
 						// 仍被其它唯一约束挡住时，会话进不来，它的子行必须一起跳过。
 						if (sqlite.prepare(`SELECT 1 FROM main.narrators WHERE id = ?`).get(id)) {
 							counts.sessionsInserted += 1;
+							touchedNarratorIds.push(id);
 						} else {
 							rejected.push(id);
 						}
 						continue;
 					}
-					if (decision === "skip") {
+					if (
+						decision === "skip" ||
+						(options.importingUserId !== undefined &&
+							(!principal || (writableBeforeImport && !writableBeforeImport.has(id))))
+					) {
 						counts.sessionsSkipped += 1;
 						skipped.push(id);
 						continue;
@@ -1219,6 +1499,7 @@ export async function applyImport(token: string, options: ImportOptions): Promis
 						[id],
 					);
 					counts.sessionsOverwritten += 1;
+					touchedNarratorIds.push(id);
 				}
 				counts.sessionsRejected = rejected.length;
 				if (rejected.length > 0) {
@@ -1249,6 +1530,11 @@ export async function applyImport(token: string, options: ImportOptions): Promis
 					excludeNarrators: excludedNarrators,
 				});
 				reconcileImportedTeamTraits(attachName);
+				// Overwrite keeps destination selector columns when the snapshot predates
+				// them. Recompute from the title and traits just written; skip leaves
+				// those rows alone. The null-only backfill still fills every other row.
+				recomputeNarratorAliasSelectors(sqlite, touchedNarratorIds);
+				backfillNarratorAliasSelectors(sqlite, { ownTransaction: false });
 				copyTable(attachName, "folder_git_identity_bindings");
 				removeInvalidFolderIdentityBindings(baselines.get("folder_git_identity_bindings") ?? 0);
 				if (
@@ -1280,6 +1566,14 @@ export async function applyImport(token: string, options: ImportOptions): Promis
 
 			// 4) 自检：只处理本次新增行，兜住无法预见的悬空引用（日志会写明表与数量）
 			repairDanglingReferences(baselines);
+			if (include.sessions) {
+				// Map only sessions still present after FK repair, never a rejected/deleted endpoint.
+				counts.communication = restoreImportedCommunication(
+					attachName,
+					excludedNarrators,
+					principal,
+				);
+			}
 			// 本次新增的请求计入用量日账本（按 rowid 基线，重复导入被主键跳过的行不会重复计数）
 			if (include.requests)
 				addImportedRequestsToUsageDaily(sqlite, baselines.get("api_requests") ?? 0);
@@ -1784,6 +2078,7 @@ export async function clearData(target: ClearTarget): Promise<ClearResult> {
 				sqlite.run(
 					`UPDATE benchmark_task_results SET narrator_id = NULL WHERE narrator_id IS NOT NULL`,
 				);
+				sqlite.run(`DELETE FROM agent_message_tasks`);
 				sqlite.run(`DELETE FROM narrator_message_refs`);
 				sqlite.run(`DELETE FROM narrator_tool_calls`);
 				sqlite.run(`DELETE FROM narrator_messages`);
@@ -1797,9 +2092,14 @@ export async function clearData(target: ClearTarget): Promise<ClearResult> {
 				sqlite.run(`DELETE FROM outline_spec_loss_scans`);
 				// Teams are their coordinator sessions: the team row restricts the session delete, and
 				// its work items and events cascade with it. Children first, explicitly.
+				sqlite.run(`DELETE FROM team_path_locks`);
 				sqlite.run(`DELETE FROM team_work_events`);
+				sqlite.run(`DELETE FROM team_work_item_dependencies`);
 				sqlite.run(`DELETE FROM team_work_items`);
 				sqlite.run(`DELETE FROM project_teams`);
+				// Exact peers first, then inheritance nodes; never reconnect children during clear.
+				sqlite.run(`DELETE FROM narrator_communication_peers`);
+				sqlite.run(`DELETE FROM narrator_communication_nodes`);
 				sqlite.run(`DELETE FROM narrators`);
 				deleted.sessions = Number(before.n);
 			}
@@ -1852,6 +2152,9 @@ export async function clearData(target: ClearTarget): Promise<ClearResult> {
 			}
 		});
 		transaction();
+		if (clearProviders) {
+			await (await import("@server/lib/credential-transfer/plugin")).clearPluginCredentialSecrets();
+		}
 		if (clearSessions) {
 			invalidateGitIdentityCache();
 			invalidateTaskBackend();

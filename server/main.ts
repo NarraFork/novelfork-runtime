@@ -77,7 +77,7 @@ import { mcpManager } from "./lib/mcp/manager";
 import { prepareMcpTools } from "./lib/mcp/tool-bridge";
 import { getNarraforkHome } from "./lib/narrafork-home";
 import { listenWithLanFallback, resolveListenHost } from "./lib/net/listen-host";
-import { reconcileNugRelayClients } from "./lib/nug-relay/manager";
+import { startNugRelayOwner, stopAllNugRelayClients } from "./lib/nug-relay/manager";
 import { openFrontendOnce } from "./lib/open-frontend";
 import { IS_WINDOWS, initWslFlag } from "./lib/platform";
 import { runPostShutdownHooks } from "./lib/post-shutdown-hooks";
@@ -185,6 +185,7 @@ import { scheduleProjectIndexRebuild, stopProjectIndexRebuild } from "./services
 import "./services/attention-hook-bridge"; // Bridge attention events into the hook system
 import { installAutoRouteSignals } from "./lib/agent/auto-route-signals";
 import { killAllBashProcesses } from "./lib/agent/tools/bash";
+import { startCommandCodeModelCatalog } from "./lib/commandcode-models";
 import { migrateAggregationsOnStartup } from "./services/aggregation-migration-service";
 import { initChatNotify } from "./services/chat-notify";
 import { initDeviceConnectionService } from "./services/device-connection-service";
@@ -259,6 +260,8 @@ await recoverProviderPrefixMigrationOnStartup().catch((error) => {
 });
 // auto:<model> routing reads live source availability (Codex accounts, key cooldowns).
 installAutoRouteSignals();
+// Publish the real Command Code directory before unattended/recovered Auto work can run.
+const stopCommandCodeModelCatalog = await startCommandCodeModelCatalog();
 // `auto` is reserved for auto:<model>; an older provider using it is renamed. A failure is
 // logged and leaves it working as an ordinary prefix, so startup never depends on it.
 // Runs on both backends (services/migration-db.ts picks the active handle).
@@ -1203,6 +1206,14 @@ async function initializeDatabaseStartup(): Promise<void> {
 			logger.warn("Legacy delegation materialization failed", { error: String(error) }),
 		);
 		if (!httpLifecycle.accepting) return cancelDatabaseStartup();
+		await import("./services/narrator-communication/initialize")
+			.then(({ initializeCommunicationNodes }) => initializeCommunicationNodes())
+			.catch((error) =>
+				logger.warn("Communication initialization failed; missing nodes remain denied", {
+					error: String(error),
+				}),
+			);
+		if (!httpLifecycle.accepting) return cancelDatabaseStartup();
 		// The server is already serving here, so a failure is logged rather than thrown. It fails
 		// closed: a grant without its authority row is rejected as invalid_grant, and a resource
 		// without its binding is not listed for the client. The next startup retries the backfill.
@@ -1233,7 +1244,7 @@ async function initializeDatabaseStartup(): Promise<void> {
 
 	try {
 		// One-shot warmup when Kimi providers exist; no periodic timer — refresh is
-		// demand-driven (stale-while-revalidate on GET /api/kimi/usages, plus a
+		// demand-driven (stale-while-revalidate on GET /api/quota-snapshots, plus a
 		// refresh when provider settings change).
 		const { refreshAllKimiUsages } = await import("./lib/kimi-usage-cache");
 		void refreshAllKimiUsages().catch(() => {});
@@ -1265,6 +1276,20 @@ async function initializeDatabaseStartup(): Promise<void> {
 	void import("./services/custom-subagent-service")
 		.then(({ moveAsideReservedTemplates }) => moveAsideReservedTemplates())
 		.catch((err) => logger.warn("Reserved subagent template check failed", { error: String(err) }));
+
+	// Whether a local executor can run here (general-executor phase 2); no side effects.
+	void import("./lib/local-executor/binary")
+		.then(({ describeLocalExecutorAvailability }) => describeLocalExecutorAvailability())
+		.then((availability) => logger.info("Local executor", { availability }))
+		.catch((err) => logger.warn("Local executor check failed", { error: String(err) }));
+	// Reconnect to a local executor an earlier run started: its sessions outlive restarts.
+	void import("./lib/local-executor/supervisor")
+		.then(({ resumeLocalExecutorIfStarted }) => resumeLocalExecutorIfStarted())
+		.then((result) => {
+			if (result?.status === "unavailable")
+				logger.warn("Local executor unavailable", { reason: result.reason });
+		})
+		.catch((err) => logger.warn("Local executor resume failed", { error: String(err) }));
 
 	// Mark any stale terminals from a previous run as exited
 	terminalService.recoverOnStartup().catch((err) => {
@@ -1345,7 +1370,7 @@ async function initializeDatabaseStartup(): Promise<void> {
 				plannedUpdate.protection,
 				ordinaryRestart.protection,
 			);
-			await recoverNarrators(protection, { heldRunIds: ordinaryRestart.heldRunIds });
+			await recoverNarrators(protection);
 			return { plannedUpdate, ordinaryRestart };
 		},
 		activeDatabaseBackend === "sqlite" ? backgroundOccupancyInitializer : undefined,
@@ -1371,6 +1396,16 @@ async function initializeDatabaseStartup(): Promise<void> {
 						restoreOrdinaryRestartRecovery(ordinaryRestart),
 					])
 				: [];
+			// A notice can be durable in the mailbox while its post-commit wake was lost to
+			// the previous process. Re-probe those recipients once recovery owners are mounted.
+			if (automaticResumeEnabled())
+				void import("./services/agent-runtime/inbox")
+					.then(({ wakeQueuedTaskNoticeRecipientsOnStartup }) =>
+						wakeQueuedTaskNoticeRecipientsOnStartup(),
+					)
+					.catch((err) =>
+						logger.warn("Startup task-notice wake reconciliation failed", { error: String(err) }),
+					);
 			const completions = recoveryHandles.flatMap((handle) => (handle ? [handle.completion] : []));
 			if (completions.length) startupReadiness.markRecovering();
 			else startupReadiness.markReady();
@@ -1591,13 +1626,14 @@ async function initializeDatabaseStartup(): Promise<void> {
 	startNotificationCenterMaintenance();
 
 	if (activeDatabaseBackend === "sqlite") {
-		// Follow coordinator archive changes, saved-output ownership and finite work-item tails.
+		// Follow coordinator archive changes, deleted coordinators and finite work-item tails.
 		startTeamDatabaseMaintenance("status", () =>
 			import("./services/teams/team-service").then(
 				({ startTeamStatusSync }) => startTeamStatusSync,
 			),
 		);
-		startTeamDatabaseMaintenance("outputs", () =>
+		// Also removes the old saved coordinator outputs once, in the background (P5).
+		startTeamDatabaseMaintenance("coordinator", () =>
 			import("./services/teams/coordinator-maintenance").then(
 				({ startCoordinatorMaintenance }) => startCoordinatorMaintenance,
 			),
@@ -1645,10 +1681,9 @@ const databaseStartup = createDatabaseReaderStartup({
 });
 const databaseStartupPromise = databaseStartup.start();
 
-// Establish client-egress relay channels for NUG providers configured with
-// local egress (docs/CODEX_CLIENT_RELAY.md). Idempotent; also reconciled after
-// every settings save.
-reconcileNugRelayClients(settings.nugProviders ?? []);
+// Own client-egress relay channels before Auto routing can select NUG. Committed
+// settings and key edits are coalesced by this same owner, outside the read path.
+startNugRelayOwner();
 
 type GracefulShutdownOptions = {
 	reason: string;
@@ -2148,6 +2183,7 @@ async function performGracefulShutdown(
 		await step("teamMaintenance.stop", () => teamMaintenanceStop, budget.businessRemaining());
 		await step("authSessions.stop", () => {});
 		await step("gateway.stop", () => gateway.shutdown());
+		await step("nugRelays.stop", () => stopAllNugRelayClients());
 		await step("prefixSnapshots.stop", () => prefixSnapshotsStop);
 		await step("notificationFanout.stop", () => fanoutStop);
 		await step("notificationMaintenance.stop", () => notificationMaintenanceStop);
@@ -2173,9 +2209,6 @@ async function performGracefulShutdown(
 			TOKEN_RECALCULATION_BATCH_TIMEOUT_MS + 5_000,
 		);
 		await step("terminalService.shutdownAll", () => terminalService.shutdownAll());
-		// The built-in apikey-quota plugin's process is owned by the shared plugin runtime
-		// supervisor, so `pluginManager.shutdown()` below stops it along with every other
-		// plugin. Keeping a dedicated teardown step here would imply a second owner.
 		if (!options.skipBashProcessKill) {
 			await step("killAllBashProcesses", () =>
 				killAllBashProcesses({ preserveAgents: preserveAgentRuns }),
@@ -2198,6 +2231,7 @@ async function performGracefulShutdown(
 			),
 		);
 		await step("pluginManager.shutdown", () => pluginManager.shutdown(), 125_000);
+		await step("commandCode.models.stop", stopCommandCodeModelCatalog);
 		unregisterExternalProviderResolver();
 		await step("mcpManager.shutdown", () => mcpManager.shutdown());
 		// Checkpoint-backed update/system shutdown: persist active browser sessions and flip the
@@ -2254,6 +2288,9 @@ async function performGracefulShutdown(
 				),
 				import("./lib/share-preview-html").then((owner) => owner.closeSharePreviewHtmlWorkers()),
 				import("./lib/agent/request-json").then((owner) => owner.closeRequestJsonWorkers()),
+				import("./lib/agent/structural/worker-client").then((owner) =>
+					owner.closeStructuralWorkers(),
+				),
 				import("./services/gen-ui/compiler").then((owner) => owner.closeGenUiCompilerWorkers()),
 				import("./lib/agent/execution/local-backend").then((owner) =>
 					owner.closeLocalGlobWorkers(),

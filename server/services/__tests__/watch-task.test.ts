@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { parseWatchCommand } from "@shared/watch-command";
 import { eq } from "drizzle-orm";
 import { cleanDb } from "../../../tests/setup";
 import { db, sqlite } from "../../db";
@@ -7,16 +8,19 @@ import {
 	narratorBufferedMessages,
 	narrators,
 	runtimePublicationOutbox,
+	userPreferences,
+	users,
 } from "../../db/schema";
 import { stopTool } from "../../lib/agent/tools/stop";
 import { watchTool } from "../../lib/agent/tools/watch";
 import type { ToolContext, ToolResult } from "../../lib/agent/types";
 import * as workerPool from "../../lib/db-worker/pool";
 import { eventBus } from "../../lib/event-bus";
+import { upsertEncodedTrait } from "../../lib/narrator-custom-traits";
+import { RUNTIME_POLICY_TRAIT_PREFIX } from "../../lib/runtime-policy-trait";
 import { delegationRegistration } from "../../lib/validators/runtime-registration";
 import { MAILBOX_LIMITS } from "../agent-runtime/limits";
 import { createMailboxStore } from "../agent-runtime/mailbox";
-import { setRunHold } from "../agent-runtime/ownership";
 import {
 	flushRuntimePublications,
 	getRuntimePublicationService,
@@ -24,8 +28,9 @@ import {
 } from "../agent-runtime/publication";
 import { backgroundTaskService } from "../background-task-service";
 import { projectPendingInjection } from "../parent-injection-queue";
-import { clearAliasRegistry } from "../subagent-alias";
+import { clearAliasRegistry, resolveTaskAlias, restoreTaskAlias } from "../subagent-alias";
 import { TERMINAL_WATCH_COMMAND_PREFIX, WATCH_COMMAND_PREFIX } from "../terminal-watch-constants";
+import { invalidateUserTraitLayer } from "../trait-layer-service";
 import {
 	createWatchObservation,
 	MAX_PUBLISH_RETRY_DELAY_MS,
@@ -34,6 +39,8 @@ import {
 	resumeWatchObservationsForTests,
 	suspendWatchObservationsForShutdown,
 } from "../watch-observation";
+import { restartResumableWatch, restartWatchPrincipal } from "../watch-restart";
+import { resumeWatchAfterRestart, type TaskWatchInput, watchTask } from "../watch-service";
 import { activeWatchSourceCount, subscribeWatchSource } from "../watch-source";
 import { captureWorkerRejection, captureWorkerRejectionThrower } from "./narrator-worker-fixture";
 
@@ -47,8 +54,15 @@ const wakes: string[] = [];
 runtimePublication.stop();
 backgroundTaskService.setBroadcastFnForTests(() => {});
 
-const context = (narratorId = PARENT): ToolContext =>
-	({ narratorId, signal: new AbortController().signal }) as ToolContext;
+/**
+ * Registers through the same service the Watch tool calls, minus the tool's 1s minimum
+ * timeout, so deadline cases do not spend real seconds waiting.
+ */
+const watchBrief = (input: TaskWatchInput, narratorId = PARENT) =>
+	watchTask(input, context(narratorId));
+
+const context = (narratorId = PARENT, userId?: string): ToolContext =>
+	({ narratorId, userId, signal: new AbortController().signal }) as ToolContext;
 
 function task(id: string) {
 	return db.select().from(backgroundTasks).where(eq(backgroundTasks.id, id)).get();
@@ -90,32 +104,6 @@ async function bashTask(id = BASH, parentNarratorId = PARENT) {
 	return backgroundTaskService.createBashTask({ id, parentNarratorId, command: "fixture-command" });
 }
 
-function completeAgent(output = "agent final result", logicalRunId = AGENT_RUN) {
-	const run = { producerKind: "agent" as const, taskId: CHILD, recipientId: PARENT, logicalRunId };
-	db.transaction((tx) => {
-		runtimePublication.reserve(run, tx);
-		runtimePublication.commit(
-			{
-				...run,
-				eventKind: "completed",
-				resultRef: runtimePublication.persistResult(run, output, tx),
-				summary: "completed",
-			},
-			tx,
-		);
-		tx.update(narrators)
-			.set({ status: "idle", substatus: '["unread"]' })
-			.where(eq(narrators.id, CHILD))
-			.run();
-	});
-	eventBus.emit({
-		type: "narrator:status_changed",
-		narratorId: CHILD,
-		status: "idle",
-		substatus: ["unread"],
-	});
-}
-
 beforeEach(() => {
 	resumeWatchObservationsForTests();
 	wakes.length = 0;
@@ -147,7 +135,6 @@ beforeEach(() => {
 
 afterEach(async () => {
 	mock.restore();
-	setRunHold(CHILD, undefined);
 	suspendWatchObservationsForShutdown();
 	for (const row of db.select().from(backgroundTasks).all()) {
 		if (row.status === "running") await backgroundTaskService.cancel(row.id);
@@ -260,11 +247,8 @@ describe("Watch result delivery survives storage outages", () => {
 		expect(onObservationEnd).toHaveBeenCalledTimes(1);
 	});
 
-	test.each([
-		"bash",
-		"agent",
-	] as const)("cancelled %s admission preserves failed delivery when cancellation storage also fails", async (type) => {
-		if (type === "bash") await bashTask();
+	test("cancelled Bash admission preserves failed delivery when cancellation storage also fails", async () => {
+		await bashTask();
 		acceleratePublicationRetries();
 		const controller = new AbortController();
 		const create = backgroundTaskService.createBashTask.bind(backgroundTaskService);
@@ -283,7 +267,7 @@ describe("Watch result delivery survives storage outages", () => {
 			return markFailed(...args);
 		});
 		const result = await watchTool.execute(
-			{ type, id: type === "bash" ? BASH : CHILD },
+			{ type: "bash", id: BASH },
 			{ ...context(), signal: controller.signal },
 		);
 		expect(result.isError).toBe(true);
@@ -297,11 +281,7 @@ describe("Watch result delivery survives storage outages", () => {
 		expect(done?.output).toContain("cancellation could not be saved");
 		expect(done?.output).toContain("No target was stopped");
 		expect(attempts).toBe(2);
-		if (type === "bash") expect(task(BASH)?.status).toBe("running");
-		else
-			expect(db.select().from(narrators).where(eq(narrators.id, CHILD)).get()?.status).toBe(
-				"working",
-			);
+		expect(task(BASH)?.status).toBe("running");
 		expect(await notices()).toHaveLength(1);
 	});
 
@@ -589,10 +569,7 @@ describe("Watch observes Bash without owning its execution", () => {
 
 	test("observations of different conditions have independent deadlines and a later completion remains ordinary", async () => {
 		await bashTask();
-		const first = await watchTool.execute(
-			{ type: "bash", id: BASH, pattern: "NEVER", timeout: 1_000 },
-			context(),
-		);
+		const first = await watchBrief({ type: "bash", id: BASH, pattern: "NEVER", timeout: 150 });
 		const second = await watchTool.execute({ type: "bash", id: BASH, timeout: 5_000 }, context());
 		expect((await settled(watchId(first)))?.output).toMatch(/deadline/i);
 		expect(task(watchId(second))?.status).toBe("running");
@@ -782,34 +759,24 @@ describe("Watch observes Bash without owning its execution", () => {
 	});
 });
 
-describe("Watch follows an agent's registered current run", () => {
-	test("returns immediately while the agent is working", async () => {
+describe("retired agent observations", () => {
+	test.each([
+		"working",
+		"idle",
+	] as const)("Watch never observes a %s child or returns saved output", async (status) => {
+		db.update(narrators)
+			.set({ status, backgroundResult: "private child body" })
+			.where(eq(narrators.id, CHILD))
+			.run();
+		const read = spyOn(getRuntimePublicationService(), "readAgentTerminalResult");
 		const result = await watchTool.execute({ type: "agent", id: CHILD }, context());
-		expect(result.isError).toBeFalsy();
-		expect(task(watchId(result))?.status).toBe("running");
-		expect(result.metadata).toMatchObject({ subagentId: CHILD, status: "watching" });
-	});
-
-	test("already completed agent results remain readable without registering or consuming notices", async () => {
-		completeAgent("saved agent output");
-		const dispatch = spyOn(workerPool, "runReadTask");
-		const result = await watchTool.execute({ type: "agent", id: CHILD }, context());
-		expect(result.isError).toBeFalsy();
-		expect(result.output).toContain("saved agent output");
-		expect(dispatch).toHaveBeenCalledWith(
-			sqlite.filename,
-			expect.objectContaining({
-				kind: "publicationTerminalResult",
-				run: { producerKind: "agent", taskId: CHILD, logicalRunId: AGENT_RUN, recipientId: PARENT },
-			}),
-			{ signal: expect.any(AbortSignal), timeoutMs: 5_000 },
-		);
-		expect(observations()).toHaveLength(0);
-		expect(await notices()).toHaveLength(1);
+		expect(result.isError).toBe(true);
+		expect(result.output).not.toContain("private child body");
+		expect(observations()).toEqual([]);
+		expect(read).not.toHaveBeenCalled();
 	});
 
 	test("terminal read failures never fall back to a main-thread result", async () => {
-		completeAgent("not an inline result");
 		const publication = getRuntimePublicationService();
 		const run = {
 			producerKind: "agent" as const,
@@ -851,203 +818,10 @@ describe("Watch follows an agent's registered current run", () => {
 			),
 		).toBeInstanceOf(workerPool.WorkersUnavailableError);
 		expect(inline).not.toHaveBeenCalled();
-
-		dispatch.mockRejectedValueOnce(new workerPool.DbReadTaskExecutionError("worker exited"));
-		const watch = await watchTool.execute({ type: "agent", id: CHILD }, context());
-		expect(watch.isError).toBe(true);
-		expect(watch.output).toContain("worker exited");
-		expect(watch.output).not.toContain("not an inline result");
-		expect(inline).not.toHaveBeenCalled();
 	});
+});
 
-	test("an observation failing its terminal read does not replace the source completion notice", async () => {
-		const read = workerPool.runReadTask;
-		const dispatch = spyOn(workerPool, "runReadTask").mockImplementation(
-			async <T>(...args: Parameters<typeof read>) => {
-				if (args[1].kind === "publicationTerminalResult")
-					throw new workerPool.DbReadTaskExecutionError("worker exited");
-				return read<T>(...args);
-			},
-		);
-		const result = await watchTool.execute({ type: "agent", id: CHILD }, context());
-		completeAgent("source output");
-		const done = await settled(watchId(result));
-		expect(dispatch.mock.calls.some(([, task]) => task.kind === "publicationTerminalResult")).toBe(
-			true,
-		);
-		expect(done?.status).toBe("failed");
-		expect(done?.output).toContain("worker exited");
-		expect(done?.output).not.toContain("source output");
-		expect((await notices()).some((notice) => notice.noticeKind === "agent")).toBe(true);
-	});
-
-	test("a running background agent cannot be watched with required authority Workers disabled", async () => {
-		await backgroundTaskService.createAgentTask({
-			id: CHILD,
-			subagentNarratorId: CHILD,
-			subagentType: "general",
-			binding: { deliverTo: { narratorId: PARENT, toolUseId: "background-agent" } },
-		});
-		await backgroundTaskService.markNarratorRunning(CHILD);
-		const setting = process.env.NARRAFORK_DB_WORKER;
-		const dispatch = spyOn(workerPool, "runReadTask");
-		try {
-			process.env.NARRAFORK_DB_WORKER = "off";
-			const result = await watchTool.execute({ type: "agent", id: CHILD }, context());
-			expect(result.isError).toBe(true);
-			expect(result.metadata).toMatchObject({ kind: "watch", status: "failed" });
-			expect(result.output).toContain("workers unavailable");
-			expect(result.output).not.toContain("Watching");
-			expect(observations()).toHaveLength(0);
-			expect(task(CHILD)?.status).toBe("running");
-			expect(
-				dispatch.mock.calls.some(([, task]) => task.kind === "publicationTerminalResult"),
-			).toBe(false);
-			expect((await notices()).filter((notice) => notice.noticeKind === "agent")).toHaveLength(0);
-		} finally {
-			if (setting === undefined) delete process.env.NARRAFORK_DB_WORKER;
-			else process.env.NARRAFORK_DB_WORKER = setting;
-		}
-	});
-
-	test("an already settled Watch rechecks team ownership after the Worker responds", async () => {
-		completeAgent("must stay private after reassignment");
-		const read = workerPool.runReadTask;
-		let reassigned = false;
-		spyOn(workerPool, "runReadTask").mockImplementation(
-			async <T>(...args: Parameters<typeof read>) => {
-				const result = await read<T>(...args);
-				if (args[1].kind === "publicationTerminalResult" && !reassigned) {
-					reassigned = true;
-					db.update(narrators)
-						.set({ runtimeRegistrationJson: delegationRegistration(OTHER, "general") })
-						.where(eq(narrators.id, CHILD))
-						.run();
-				}
-				return result;
-			},
-		);
-		const result = await watchTool.execute({ type: "agent", id: CHILD }, context());
-		expect(reassigned).toBe(true);
-		expect(result.isError).toBe(true);
-		expect(result.output).toContain("access was revoked");
-		expect(result.output).not.toContain("must stay private after reassignment");
-	});
-
-	test("agent completion during registration is not missed", async () => {
-		const create = backgroundTaskService.createBashTask.bind(backgroundTaskService);
-		const registration = spyOn(backgroundTaskService, "createBashTask").mockImplementationOnce(
-			async (input) => {
-				const row = await create(input);
-				completeAgent("agent registration gap result");
-				return row;
-			},
-		);
-		const result = await watchTool.execute({ type: "agent", id: CHILD }, context());
-		expect(registration).toHaveBeenCalledTimes(1);
-		expect((await settled(watchId(result)))?.status).toBe("completed");
-		expect(await notices()).toHaveLength(1);
-	});
-
-	test("two agent observations preserve the ordinary notice exactly once", async () => {
-		const results = await Promise.all([
-			watchTool.execute({ type: "agent", id: CHILD }, context()),
-			watchTool.execute({ type: "agent", id: CHILD }, context()),
-		]);
-		completeAgent("ordinary agent final");
-		for (const result of results)
-			expect((await settled(watchId(result)))?.status).toBe("completed");
-		expect(await notices()).toHaveLength(1);
-		expect(wakes).toEqual([PARENT]);
-	});
-
-	test("an agent deadline does not stop its working run", async () => {
-		const result = await watchTool.execute({ type: "agent", id: CHILD, timeout: 1_000 }, context());
-		const done = await settled(watchId(result));
-		expect(done?.status).toBe("completed");
-		expect(done?.output).toMatch(/deadline|timed out/i);
-		expect(done?.output).toContain("target was not stopped");
-		expect(db.select().from(narrators).where(eq(narrators.id, CHILD)).get()?.status).toBe(
-			"working",
-		);
-	});
-
-	test("a takeover is reported as human control rather than a successful agent result", async () => {
-		setRunHold(CHILD, { released: false });
-		const result = await watchTool.execute({ type: "agent", id: CHILD }, context());
-		expect(result.metadata).toMatchObject({ status: "taken_over" });
-		expect(result.output).toContain("not a completed result");
-		expect(observations()).toHaveLength(0);
-	});
-
-	for (const change of ["superseded", "taken_over"] as const) {
-		test(`an agent becoming ${change} during terminal-result reading never publishes the old body`, async () => {
-			const publication = getRuntimePublicationService();
-			const read = publication.readAgentTerminalResult.bind(publication);
-			const interrupted = spyOn(publication, "readAgentTerminalResult").mockImplementationOnce(
-				async (...args) => {
-					const old = await read(...args);
-					expect(old?.output).toBe("stale terminal body must not be republished");
-					if (change === "superseded") {
-						db.update(narrators)
-							.set({ logicalRunId: "replacement-during-read", status: "working" })
-							.where(eq(narrators.id, CHILD))
-							.run();
-					} else setRunHold(CHILD, { released: false });
-					return old;
-				},
-			);
-			const result = await watchTool.execute({ type: "agent", id: CHILD }, context());
-			completeAgent("stale terminal body must not be republished");
-			const done = await settled(watchId(result));
-			expect(interrupted).toHaveBeenCalledTimes(1);
-			expect(done?.status).toBe("completed");
-			expect(done?.output).toContain(change);
-			expect(done?.output).not.toContain("stale terminal body must not be republished");
-		});
-	}
-
-	test("a replaced agent run cannot fulfil an observation of its old run", async () => {
-		const result = await watchTool.execute({ type: "agent", id: CHILD }, context());
-		db.update(narrators)
-			.set({ logicalRunId: "watch-agent-run-2" })
-			.where(eq(narrators.id, CHILD))
-			.run();
-		eventBus.emit({
-			type: "narrator:status_changed",
-			narratorId: CHILD,
-			status: "working",
-			substatus: [],
-		});
-		const done = await settled(watchId(result));
-		expect(done?.status).toBe("completed");
-		expect(done?.output).toContain("superseded");
-		expect(done?.output).not.toContain("agent final result");
-	});
-
-	test("deleting the observed agent ends the observation and detaches its listeners", async () => {
-		const subscribe = spyOn(eventBus, "on");
-		const unsubscribe = spyOn(eventBus, "off");
-		const result = await watchTool.execute(
-			{ type: "agent", id: CHILD, timeout: 86_400_000 },
-			context(),
-		);
-		const deadline = Date.now() + 1_500;
-		while (
-			!subscribe.mock.calls.some(([type]) => type === "narrator:deleted") &&
-			Date.now() < deadline
-		)
-			await Bun.sleep(5);
-		expect(subscribe.mock.calls.some(([type]) => type === "narrator:deleted")).toBe(true);
-		db.delete(narrators).where(eq(narrators.id, CHILD)).run();
-		eventBus.emit({ type: "narrator:deleted", narratorId: CHILD, title: "Watch child" });
-		const done = await settled(watchId(result));
-		expect(done?.status).toBe("completed");
-		expect(done?.output).toContain("unavailable");
-		for (const [type, listener] of subscribe.mock.calls)
-			expect(unsubscribe).toHaveBeenCalledWith(type, listener);
-	});
-
+describe("observation lifecycle", () => {
 	test("deleting the observing owner releases its observation exactly once without a target kill", async () => {
 		// This case owns no child session; remove the unrelated fixture's restrictive parent FK.
 		db.delete(narrators).where(eq(narrators.id, CHILD)).run();
@@ -1071,33 +845,259 @@ describe("Watch follows an agent's registered current run", () => {
 		expect(disposed).toHaveBeenCalledTimes(1);
 		expect(db.select().from(narratorBufferedMessages).all()).toHaveLength(0);
 	});
+});
 
-	test("shutdown releases an observation and restart reports interruption without stopping the agent", async () => {
-		const result = await watchTool.execute({ type: "agent", id: CHILD }, context());
-		const id = watchId(result);
-		suspendWatchObservationsForShutdown();
-		await backgroundTaskService.killAll();
+const OWNER = "watch-task-owner";
+
+/** Give the watcher a known execution identity: re-attachment authorizes as it. */
+function ownWatcher(traits: string[] = []) {
+	const now = new Date().toISOString();
+	db.insert(users).values({ id: OWNER, username: OWNER, passwordHash: "x", createdAt: now }).run();
+	if (traits.length)
+		db.insert(userPreferences)
+			.values({ id: `${OWNER}-prefs`, userId: OWNER, traits, createdAt: now, updatedAt: now })
+			.run();
+	db.update(narrators).set({ ownerUserId: OWNER }).where(eq(narrators.id, PARENT)).run();
+	// Preference writes invalidate the cached user layer; this direct insert must too.
+	invalidateUserTraitLayer(OWNER);
+}
+
+/** Shut down, then recover as a fresh process would: observation state starts empty. */
+async function restart(): Promise<void> {
+	suspendWatchObservationsForShutdown();
+	await backgroundTaskService.killAll();
+	resumeWatchObservationsForTests();
+	clearAliasRegistry(PARENT);
+	await backgroundTaskService.recoverStaleTasksAfterRestart();
+}
+
+/** Simulate a new process reattaching a durable Bash task whose execution survived. */
+async function resumeSurvivingBashWatch(id: string): Promise<boolean> {
+	suspendWatchObservationsForShutdown();
+	resumeWatchObservationsForTests();
+	clearAliasRegistry(PARENT);
+	const row = task(id);
+	const target = parseWatchCommand(row?.command);
+	if (!row || !restartResumableWatch(target, row.createdAt)) return false;
+	return resumeWatchAfterRestart(
+		{
+			id,
+			parentNarratorId: row.parentNarratorId,
+			alias: row.alias,
+			createdAt: row.createdAt,
+			principal: restartWatchPrincipal(row.principalJson),
+		},
+		target,
+	);
+}
+
+describe("lifecycle watches are re-attached after a restart", () => {
+	beforeEach(() => ownWatcher());
+
+	test("a persisted legacy agent watch ends without reattaching or returning child output", async () => {
+		const id = "legacy-agent-watch";
+		db.update(narrators)
+			.set({ backgroundResult: "private child body" })
+			.where(eq(narrators.id, CHILD))
+			.run();
+		await backgroundTaskService.createBashTask({
+			id,
+			parentNarratorId: PARENT,
+			command: `[watch] agent ${JSON.stringify(CHILD)} run ${JSON.stringify(AGENT_RUN)} timeout 60000`,
+			principal: { userId: null },
+		});
+		await restart();
+		expect(task(id)?.status).toBe("failed");
+		expect(task(id)?.output).not.toContain("private child body");
+		expect(activeWatchSourceCount()).toBe(0);
+	});
+
+	test("a Bash watch keeps its original deadline instead of restarting the clock", async () => {
+		await bashTask();
+		const id = watchId(
+			await watchTool.execute({ type: "bash", id: BASH, timeout: 60_000 }, context()),
+		);
+		// The row was registered 59.7s ago: only ~300ms of its 60s deadline remain.
+		db.update(backgroundTasks)
+			.set({ createdAt: new Date(Date.now() - 59_700).toISOString() })
+			.where(eq(backgroundTasks.id, id))
+			.run();
+		expect(await resumeSurvivingBashWatch(id)).toBe(true);
 		expect(task(id)?.status).toBe("running");
-		await backgroundTaskService.recoverStaleTasksAfterRestart();
+		const row = await settled(id);
+		expect(row?.status).toBe("completed");
+		expect(row?.output).toMatch(/deadline/i);
+		expect(task(BASH)?.status).toBe("running");
+	});
+
+	test("a watch whose deadline passed while the server was down is not reattached", async () => {
+		await bashTask();
+		const id = watchId(
+			await watchTool.execute({ type: "bash", id: BASH, timeout: 1_000 }, context()),
+		);
+		db.update(backgroundTasks)
+			.set({ createdAt: new Date(Date.now() - 5_000).toISOString() })
+			.where(eq(backgroundTasks.id, id))
+			.run();
+		expect(await resumeSurvivingBashWatch(id)).toBe(false);
+	});
+
+	test("a Bash watch is not moved onto a different run of the same task", async () => {
+		await bashTask();
+		const id = watchId(await watchTool.execute({ type: "bash", id: BASH }, context()));
+		db.update(backgroundTasks)
+			.set({ logicalRunId: "a-later-run" })
+			.where(eq(backgroundTasks.id, BASH))
+			.run();
+		expect(await resumeSurvivingBashWatch(id)).toBe(false);
+	});
+
+	test("a Bash watch whose target did not survive the restart ends with a waking interruption", async () => {
+		await bashTask();
+		const id = watchId(await watchTool.execute({ type: "bash", id: BASH }, context()));
+		await restart();
+		// Shutdown cancelled the ordinary command; its cancelled notice never wakes the
+		// watcher, so the watch must still report the interruption itself.
+		expect(task(BASH)?.status).toBe("cancelled");
 		expect(task(id)?.status).toBe("failed");
 		expect(task(id)?.output).toMatch(/interrupted.*server restart/i);
-		expect(task(id)?.output).toContain("target was not stopped");
-		expect(db.select().from(narrators).where(eq(narrators.id, CHILD)).get()?.status).toBe(
-			"working",
+		wakes.length = 0;
+		const texts = (await notices()).map((notice) => notice.text ?? "");
+		// The watch publishes its own failed notice, which wakes the watcher.
+		const alias = task(id)?.alias ?? id;
+		expect(texts.some((text) => text.includes(`(ID: ${alias}) failed`))).toBe(true);
+		expect(wakes).toContain(PARENT);
+	});
+
+	test("a Bash watch of a still-running target is re-attached and completes once", async () => {
+		await bashTask();
+		const id = watchId(await watchTool.execute({ type: "bash", id: BASH }, context()));
+		expect(await resumeSurvivingBashWatch(id)).toBe(true);
+		expect(observations().filter((watch) => watch.status === "running")).toHaveLength(1);
+		await backgroundTaskService.markCompleted(BASH, "service output");
+		const done = await settled(id);
+		expect(done?.status).toBe("completed");
+		expect(done?.output).toContain("Observation fulfilled by the ordinary bash completion notice");
+		expect(await notices()).toHaveLength(1);
+	});
+
+	test("a Bash text watch still ends as interrupted: missed output cannot be replayed", async () => {
+		await bashTask();
+		const id = watchId(
+			await watchTool.execute({ type: "bash", id: BASH, pattern: "READY" }, context()),
 		);
+		await restart();
+		expect(task(id)?.status).toBe("failed");
+		expect(task(id)?.output).toMatch(/interrupted.*server restart/i);
+	});
+
+	test("a re-attached watch can still be cancelled with Stop", async () => {
+		await bashTask();
+		const id = watchId(await watchTool.execute({ type: "bash", id: BASH }, context()));
+		expect(await resumeSurvivingBashWatch(id)).toBe(true);
+		expect(task(id)?.status).toBe("running");
+		expect(await backgroundTaskService.cancel(id)).toBe(true);
+		expect(task(id)?.status).toBe("cancelled");
+		expect(observations().filter((row) => row.status === "running")).toHaveLength(0);
+		expect(task(BASH)?.status).toBe("running");
+	});
+});
+
+describe("re-attachment keeps identity, authority and extended deadlines", () => {
+	test("a watch row that does not record its registrant is not re-attached", async () => {
+		await bashTask();
+		const id = watchId(await watchTool.execute({ type: "bash", id: BASH }, context()));
+		expect(task(id)?.principalJson).toEqual({ userId: null });
+		db.update(backgroundTasks).set({ principalJson: null }).where(eq(backgroundTasks.id, id)).run();
+		expect(await resumeSurvivingBashWatch(id)).toBe(false);
+	});
+
+	test("the registrant's user-level revocation applies to re-attachment", async () => {
+		await bashTask();
+		ownWatcher();
+		const id = watchId(await watchTool.execute({ type: "bash", id: BASH }, context(PARENT, OWNER)));
+		expect(task(id)?.principalJson).toEqual({ userId: OWNER });
+		db.insert(userPreferences)
+			.values({
+				id: `${OWNER}-prefs`,
+				userId: OWNER,
+				traits: upsertEncodedTrait([], RUNTIME_POLICY_TRAIT_PREFIX, {
+					version: 1,
+					tools: ["Read"],
+				}),
+				createdAt: new Date().toISOString(),
+				updatedAt: new Date().toISOString(),
+			})
+			.run();
+		invalidateUserTraitLayer(OWNER);
+		await expect(resumeSurvivingBashWatch(id)).rejects.toThrow("Observation access was revoked");
+	});
+
+	test("a later collaborator's policy is never borrowed for another user's watch", async () => {
+		await bashTask();
+		ownWatcher();
+		const id = watchId(await watchTool.execute({ type: "bash", id: BASH }, context(PARENT, OWNER)));
+		// A collaborator whose own policy excludes Watch now drives the session.
+		const now = new Date().toISOString();
+		db.insert(users)
+			.values({ id: "collab", username: "collab", passwordHash: "x", createdAt: now })
+			.run();
+		db.insert(userPreferences)
+			.values({
+				id: "collab-prefs",
+				userId: "collab",
+				traits: upsertEncodedTrait([], RUNTIME_POLICY_TRAIT_PREFIX, {
+					version: 1,
+					tools: ["Read"],
+				}),
+				createdAt: now,
+				updatedAt: now,
+			})
+			.run();
+		invalidateUserTraitLayer("collab");
+		db.update(narrators).set({ ownerUserId: "collab" }).where(eq(narrators.id, PARENT)).run();
+		expect(await resumeSurvivingBashWatch(id)).toBe(true);
+		// Re-authorized as the registrant, whose policy still allows it.
+		expect(task(id)?.status).toBe("running");
+	});
+
+	test("a repeated watch's extended deadline survives a restart", async () => {
+		await bashTask();
+		ownWatcher();
+		const first = await watchTool.execute({ type: "bash", id: BASH, timeout: 1_000 }, context());
+		const id = watchId(first);
+		await watchTool.execute({ type: "bash", id: BASH, timeout: 60_000 }, context());
+		expect(parseWatchCommand(task(id)?.command)?.timeoutMs).toBeGreaterThanOrEqual(60_000);
+		// Restart after the first deadline but well before the extended one.
+		const createdAt = Date.parse(task(id)?.createdAt ?? "");
+		db.update(backgroundTasks)
+			.set({ createdAt: new Date(createdAt - 5_000).toISOString() })
+			.where(eq(backgroundTasks.id, id))
+			.run();
+		expect(await resumeSurvivingBashWatch(id)).toBe(true);
+		expect(task(id)?.status).toBe("running");
+	});
+
+	test("persisted handles are restored exactly, whatever order rows are recovered in", () => {
+		const long = "w".repeat(40);
+		// Registered first: `long`; registered second: `long-2`. Recovered in reverse order.
+		expect(restoreTaskAlias(PARENT, "second", `${long}-2`).alias).toBe(`${long}-2`);
+		expect(restoreTaskAlias(PARENT, "first", long).alias).toBe(long);
+		expect(resolveTaskAlias(PARENT, long)).toBe("first");
+		expect(resolveTaskAlias(PARENT, `${long}-2`)).toBe("second");
 	});
 });
 
 describe("repeated watches by one watcher are deduplicated", () => {
 	test("a repeated Bash watch reuses its observation and extends the deadline to the later one", async () => {
 		await bashTask();
-		const first = await watchTool.execute({ type: "bash", id: BASH, timeout: 1_000 }, context());
-		const repeat = await watchTool.execute({ type: "bash", id: BASH, timeout: 1_500 }, context());
+		const first = await watchBrief({ type: "bash", id: BASH, timeout: 300 });
+		const repeat = await watchBrief({ type: "bash", id: BASH, timeout: 700 });
 		expect(watchId(repeat)).toBe(watchId(first));
 		expect(repeat.metadata).toMatchObject({ status: "watching", reused: true });
 		expect(repeat.output).toContain("no second watch was added");
 		expect(observations()).toHaveLength(1);
-		await Bun.sleep(1_200);
+		await Bun.sleep(500);
 		expect(task(watchId(first))?.status).toBe("running");
 		expect((await settled(watchId(first)))?.output).toMatch(/deadline/i);
 		expect(await notices()).toHaveLength(1);
@@ -1106,9 +1106,9 @@ describe("repeated watches by one watcher are deduplicated", () => {
 
 	test("a repeated Bash watch never shortens the existing deadline", async () => {
 		await bashTask();
-		const first = await watchTool.execute({ type: "bash", id: BASH, timeout: 1_500 }, context());
-		await watchTool.execute({ type: "bash", id: BASH, timeout: 1_000 }, context());
-		await Bun.sleep(1_200);
+		const first = await watchBrief({ type: "bash", id: BASH, timeout: 700 });
+		await watchBrief({ type: "bash", id: BASH, timeout: 300 });
+		await Bun.sleep(500);
 		expect(task(watchId(first))?.status).toBe("running");
 		expect((await settled(watchId(first)))?.output).toMatch(/deadline/i);
 		expect(await notices()).toHaveLength(1);
@@ -1147,35 +1147,11 @@ describe("repeated watches by one watcher are deduplicated", () => {
 		expect(await notices()).toHaveLength(1);
 	});
 
-	test("a repeated agent watch reuses its observation and one completion notifies once", async () => {
-		const first = await watchTool.execute({ type: "agent", id: CHILD }, context());
-		const repeat = await watchTool.execute({ type: "agent", id: CHILD }, context());
-		expect(watchId(repeat)).toBe(watchId(first));
-		expect(observations()).toHaveLength(1);
-		completeAgent("agent final once");
-		expect((await settled(watchId(first)))?.status).toBe("completed");
-		expect(await notices()).toHaveLength(1);
-		expect(wakes).toEqual([PARENT]);
-	});
-
-	test("a repeated agent watch times out once", async () => {
-		const first = await watchTool.execute({ type: "agent", id: CHILD, timeout: 1_000 }, context());
-		await watchTool.execute({ type: "agent", id: CHILD, timeout: 1_000 }, context());
-		expect((await settled(watchId(first)))?.output).toMatch(/deadline/i);
-		expect(await notices()).toHaveLength(1);
-	});
-
 	test("a new watch after the first one settled is registered afresh", async () => {
 		await bashTask();
-		const first = await watchTool.execute(
-			{ type: "bash", id: BASH, pattern: "NEVER", timeout: 1_000 },
-			context(),
-		);
+		const first = await watchBrief({ type: "bash", id: BASH, pattern: "NEVER", timeout: 150 });
 		expect((await settled(watchId(first)))?.output).toMatch(/deadline/i);
-		const again = await watchTool.execute(
-			{ type: "bash", id: BASH, pattern: "NEVER", timeout: 1_000 },
-			context(),
-		);
+		const again = await watchBrief({ type: "bash", id: BASH, pattern: "NEVER", timeout: 150 });
 		expect(watchId(again)).not.toBe(watchId(first));
 		expect(again.metadata?.reused).toBeUndefined();
 	});

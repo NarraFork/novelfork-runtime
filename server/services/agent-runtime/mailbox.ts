@@ -1,7 +1,8 @@
 import { readQuery, readQueryFirst } from "@server/db/worker-read";
 import { mailboxReplyContext } from "@shared/reply-context";
-import { and, asc, desc, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import {
+	agentMessageTasks,
 	narratorBufferedMessages as mailbox,
 	narratorMessageRefs,
 	narrators,
@@ -15,7 +16,9 @@ import {
 	boundedError,
 	boundedJson,
 	mailboxDedupeKey,
+	mailboxInputSourceKey,
 	pointer,
+	RETIRED_AGENT_NOTICE_REASON,
 	recipientDeletedReceiptPatch,
 	semanticEditReceiptPatch,
 } from "./mailbox-shared";
@@ -27,6 +30,7 @@ export { boundedError, boundedJson, mailboxDedupeKey };
 import type {
 	EligibleMailboxHead,
 	EnqueueResult,
+	MailboxCancelOptions,
 	MailboxClaim,
 	MailboxInput,
 	MailboxRow,
@@ -42,9 +46,13 @@ import { runAtomicWrite } from "./runtime-write";
 
 const pendingStates = ["queued", "claimed", "failed"] as const;
 const now = () => new Date().toISOString();
+// Receipt fingerprints outlive payload cleanup for the existing seven-day dedupe window.
+const receiptMetadata = sql<
+	string | null
+>`CASE WHEN ${mailbox.kind} = 'user_input' AND json_valid(${mailbox.metadataJson}) AND json_type(${mailbox.metadataJson}, '$.submissionFingerprint') = 'text' THEN json_object('submissionFingerprint', json_extract(${mailbox.metadataJson}, '$.submissionFingerprint'), 'submissionAttachments', json_extract(${mailbox.metadataJson}, '$.submissionAttachments')) ELSE NULL END`;
 const releasedPayload = {
 	text: "",
-	metadataJson: null,
+	metadataJson: receiptMetadata,
 	payloadRefJson: null,
 	imagesJson: null,
 	mediaJson: null,
@@ -270,7 +278,7 @@ export function createMailboxStore(db: RuntimeDb) {
 				sourceNarratorId: input.kind === "agent_message" ? input.sourceNarratorId : null,
 				sourceToolCallId: input.kind === "agent_message" ? input.sourceToolCallId : null,
 				sourceAttempt: input.kind === "agent_message" ? input.sourceAttempt : null,
-				sourceKey: input.kind !== "user_input" ? input.sourceKey : input.requestKey,
+				sourceKey: mailboxInputSourceKey(input),
 				...sizes,
 				projectedByteSize: input.projectedByteSize,
 				arrivalSeq,
@@ -511,13 +519,23 @@ export function createMailboxStore(db: RuntimeDb) {
 				.select({
 					id: mailbox.id,
 					narratorId: mailbox.narratorId,
+					state: mailbox.state,
+					kind: mailbox.kind,
+					noticeKind: mailbox.noticeKind,
 					claimToken: mailbox.claimToken,
 					claimEpoch: mailbox.claimEpoch,
 				})
 				.from(mailbox)
 				.where(
 					and(
-						eq(mailbox.state, "claimed"),
+						or(
+							eq(mailbox.state, "claimed"),
+							and(
+								inArray(mailbox.state, ["queued", "failed"]),
+								eq(mailbox.kind, "task_notice"),
+								eq(mailbox.noticeKind, "agent"),
+							),
+						),
 						options.afterId ? gt(mailbox.id, options.afterId) : undefined,
 					),
 				)
@@ -528,11 +546,25 @@ export function createMailboxStore(db: RuntimeDb) {
 			for (const row of page.slice(0, limit)) {
 				if (row.claimToken?.startsWith(prefix)) continue;
 				const hasProcessIdentity = /^process:[A-Za-z0-9_-]+:.+$/.test(row.claimToken ?? "");
-				if (!hasProcessIdentity && options.legacyOwnerTerminated?.(row) !== true) continue;
+				if (
+					row.state === "claimed" &&
+					!hasProcessIdentity &&
+					options.legacyOwnerTerminated?.(row) !== true
+				)
+					continue;
 				recovered += tx
 					.update(mailbox)
 					.set({
-						state: "queued",
+						...(row.kind === "task_notice" && row.noticeKind === "agent"
+							? {
+									state: "cancelled" as const,
+									lastError: RETIRED_AGENT_NOTICE_REASON,
+									metadataJson: null,
+									text: "",
+									byteSize: 0,
+									projectedByteSize: 0,
+								}
+							: { state: "queued" as const }),
 						claimToken: null,
 						claimEpoch: null,
 						claimedAt: null,
@@ -541,7 +573,7 @@ export function createMailboxStore(db: RuntimeDb) {
 					.where(
 						and(
 							eq(mailbox.id, row.id),
-							eq(mailbox.state, "claimed"),
+							eq(mailbox.state, row.state),
 							row.claimToken == null
 								? isNull(mailbox.claimToken)
 								: eq(mailbox.claimToken, row.claimToken),
@@ -686,6 +718,52 @@ export function createMailboxStore(db: RuntimeDb) {
 				return claimed;
 			});
 		},
+		/** The model already received an answer from its canonical history row. The
+		 * notice is only a wake signal, so acknowledge it without claiming unrelated work. */
+		adoptPersistedQuestionAnswer(narratorId: string, messageId: string, refId: string) {
+			return runAtomicWrite(db, "mailbox.adoptPersistedQuestionAnswer", (tx) => {
+				const at = now();
+				const ref = tx
+					.update(narratorMessageRefs)
+					.set({ injectionConsumedAt: new Date(at) })
+					.where(
+						and(
+							eq(narratorMessageRefs.id, refId),
+							eq(narratorMessageRefs.narratorId, narratorId),
+							eq(narratorMessageRefs.messageId, messageId),
+							isNull(narratorMessageRefs.injectionConsumedAt),
+						),
+					)
+					.returning({ id: narratorMessageRefs.id })
+					.get();
+				if (!ref) return;
+				tx.update(mailbox)
+					.set({
+						...releasedPayload,
+						state: "materialized",
+						recipientRefId: ref.id,
+						currentMessageId: messageId,
+						adoptedAt: at,
+						adoptedRevision: sql`${mailbox.contentRevision}`,
+						currentAdoptedAt: at,
+						currentAdoptedRevision: sql`${mailbox.contentRevision}`,
+						currentRevision: sql`${mailbox.contentRevision}`,
+						updatedAt: at,
+					})
+					.where(
+						and(
+							eq(mailbox.narratorId, narratorId),
+							eq(mailbox.sourceKey, `question-answer:${messageId}`),
+							eq(mailbox.recipientMessageId, messageId),
+							eq(mailbox.kind, "task_notice"),
+							eq(mailbox.state, "queued"),
+							eq(mailbox.receiptDisposition, "active"),
+							isNull(mailbox.currentAdoptedAt),
+						),
+					)
+					.run();
+			});
+		},
 		materialize(claim: MailboxClaim, materializer: Materializer) {
 			return runAtomicWrite(db, "mailbox.materialize", (tx) => {
 				const row = requireClaim(tx, claim);
@@ -745,12 +823,133 @@ export function createMailboxStore(db: RuntimeDb) {
 				return rows.length;
 			});
 		},
+		/** Park an independent /new and retain every payload field. Never consult execution ownership. */
+		holdIndependentUserCommand(
+			narratorId: string,
+			id: string,
+			targetNarratorId: string,
+			expected: {
+				state: "queued" | "failed" | "claimed";
+				revision: number;
+				metadataJson: string | null;
+				claim?: MailboxClaim;
+			},
+			reason: string,
+		) {
+			pointer(targetNarratorId);
+			const metadata = JSON.parse(expected.metadataJson ?? "{}");
+			if (
+				metadata.independentNewNarratorId &&
+				metadata.independentNewNarratorId !== targetNarratorId
+			)
+				return false;
+			const claim = expected.claim;
+			if (
+				expected.state === "claimed" &&
+				(!claim || claim.id !== id || claim.narratorId !== narratorId)
+			)
+				return false;
+			return (
+				db
+					.update(mailbox)
+					.set({
+						state: "failed",
+						metadataJson: JSON.stringify({
+							...metadata,
+							independentNewNarratorId: targetNarratorId,
+						}),
+						contentRevision: expected.revision + 1,
+						claimToken: null,
+						claimEpoch: null,
+						claimedAt: null,
+						lastError: boundedError(reason),
+						updatedAt: now(),
+					})
+					.where(
+						and(
+							eq(mailbox.id, id),
+							eq(mailbox.narratorId, narratorId),
+							eq(mailbox.kind, "user_input"),
+							eq(mailbox.state, expected.state),
+							eq(mailbox.contentRevision, expected.revision),
+							expected.metadataJson === null
+								? isNull(mailbox.metadataJson)
+								: eq(mailbox.metadataJson, expected.metadataJson),
+							expected.state === "claimed" && claim
+								? eq(mailbox.claimToken, claim.token)
+								: undefined,
+							expected.state === "claimed" && claim
+								? eq(mailbox.claimEpoch, claim.epoch)
+								: undefined,
+						),
+					)
+					.returning({ id: mailbox.id })
+					.all().length === 1
+			);
+		},
+		/** Durable receipt for an accepted independent target; payload is no longer needed. */
+		completeIndependentUserCommand(
+			narratorId: string,
+			id: string,
+			targetNarratorId: string,
+			expected: { revision: number; metadataJson: string | null },
+			reason: string,
+		) {
+			pointer(targetNarratorId);
+			const metadata = JSON.parse(expected.metadataJson ?? "{}");
+			if (
+				metadata.independentNewNarratorId !== targetNarratorId ||
+				metadata.independentNewCompleted
+			)
+				return false;
+			return (
+				db
+					.update(mailbox)
+					.set({
+						...releasedPayload,
+						metadataJson: JSON.stringify({
+							independentNewNarratorId: targetNarratorId,
+							independentNewCompleted: true,
+							stagingId: metadata.stagingId ?? id,
+							submissionFingerprint: metadata.submissionFingerprint,
+							submissionAttachments: metadata.submissionAttachments,
+						}),
+						state: "cancelled",
+						contentRevision: expected.revision + 1,
+						claimToken: null,
+						claimEpoch: null,
+						claimedAt: null,
+						lastError: boundedError(reason),
+						updatedAt: now(),
+					})
+					.where(
+						and(
+							eq(mailbox.id, id),
+							eq(mailbox.narratorId, narratorId),
+							eq(mailbox.kind, "user_input"),
+							eq(mailbox.state, "failed"),
+							eq(mailbox.contentRevision, expected.revision),
+							expected.metadataJson === null
+								? isNull(mailbox.metadataJson)
+								: eq(mailbox.metadataJson, expected.metadataJson),
+						),
+					)
+					.returning({ id: mailbox.id })
+					.all().length === 1
+			);
+		},
 		retryFailed(deliveryId: string) {
 			return (
 				db
 					.update(mailbox)
 					.set({ state: "queued", claimAttempts: 0, lastError: null, updatedAt: now() })
-					.where(and(eq(mailbox.deliveryId, deliveryId), eq(mailbox.state, "failed")))
+					.where(
+						and(
+							eq(mailbox.deliveryId, deliveryId),
+							eq(mailbox.state, "failed"),
+							sql`json_extract(${mailbox.metadataJson}, '$.independentNewNarratorId') IS NULL`,
+						),
+					)
 					.returning({ id: mailbox.id })
 					.all().length === 1
 			);
@@ -760,24 +959,14 @@ export function createMailboxStore(db: RuntimeDb) {
 			deliveryId: string,
 			reason: string,
 			expected?: { state: MailboxRow["state"]; revision: number },
+			options: MailboxCancelOptions = {},
 		) {
-			const changed =
-				db
+			return runAtomicWrite(db, "mailbox.cancel", (tx) => {
+				const updated = tx
 					.update(mailbox)
 					.set({
+						...releasedPayload,
 						state: "cancelled",
-						text: "",
-						imagesJson: null,
-						mediaJson: null,
-						textFilePathsJson: null,
-						fileReferencesJson: null,
-						payloadRefJson: null,
-						metadataJson: null,
-						creatorJson: null,
-						commandText: null,
-						bashCommand: null,
-						byteSize: 0,
-						projectedByteSize: 0,
 						lastError: boundedError(reason),
 						updatedAt: now(),
 					})
@@ -787,12 +976,33 @@ export function createMailboxStore(db: RuntimeDb) {
 							inArray(mailbox.state, ["queued", "failed"]),
 							expected ? eq(mailbox.state, expected.state) : undefined,
 							expected ? eq(mailbox.contentRevision, expected.revision) : undefined,
+							options.discardPendingAgentMessage
+								? and(
+										eq(mailbox.kind, "agent_message"),
+										eq(mailbox.state, "queued"),
+										isNull(mailbox.recipientRefId),
+										isNull(mailbox.currentMessageId),
+										isNull(mailbox.adoptedRevision),
+										isNull(mailbox.currentAdoptedRevision),
+									)
+								: undefined,
 						),
 					)
-					.returning({ id: mailbox.id })
-					.all().length === 1;
-			if (expected && !changed) throw new RuntimeReadConflictError();
-			return changed;
+					.returning({ id: mailbox.id, recipientMessageId: mailbox.recipientMessageId })
+					.all();
+				if (expected && updated.length !== 1) throw new RuntimeReadConflictError();
+				const messageId = updated[0]?.recipientMessageId;
+				// Task identities are reserved recipient message IDs, not mailbox row IDs.
+				// Ordinary cancellation/GC/history deletion must never retract task facts.
+				if (options.discardPendingAgentMessage && messageId) {
+					tx.delete(agentMessageTasks).where(eq(agentMessageTasks.sourceInboxId, messageId)).run();
+					tx.update(agentMessageTasks)
+						.set({ receiptInboxId: null })
+						.where(eq(agentMessageTasks.receiptInboxId, messageId))
+						.run();
+				}
+				return updated.length === 1;
+			});
 		},
 		/** Revert/cancel owner uses its exact claim; arbitrary UI cancellation cannot release another owner's payload. */
 		cancelClaim(claim: MailboxClaim, reason: string) {
@@ -880,6 +1090,7 @@ export function createMailboxStore(db: RuntimeDb) {
 							eq(mailbox.kind, "user_input"),
 							eq(mailbox.state, "queued"),
 							isNull(mailbox.payloadRefJson),
+							sql`json_extract(${mailbox.metadataJson}, '$.independentNewNarratorId') IS NULL`,
 						),
 					)
 					.returning({ id: mailbox.id })

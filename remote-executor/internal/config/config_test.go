@@ -608,3 +608,124 @@ func TestDisableShellFlag(t *testing.T) {
 		t.Error("DisableShell should be true")
 	}
 }
+
+func TestDefaultStateDirFollowsThePlatformConvention(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+	dir, err := DefaultStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"windows": filepath.Join(home, "AppData", "Local", "narrafork-executor"),
+		"darwin":  filepath.Join(home, "Library", "Application Support", "narrafork-executor"),
+	}[runtime.GOOS]
+	if want == "" {
+		want = filepath.Join(home, ".local", "state", "narrafork-executor")
+	}
+	if dir != want {
+		t.Fatalf("DefaultStateDir() = %q, want %q", dir, want)
+	}
+	if runtime.GOOS == "linux" {
+		t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg"))
+		if dir, _ := DefaultStateDir(); dir != filepath.Join(home, "xdg", "narrafork-executor") {
+			t.Fatalf("XDG_STATE_HOME ignored: %q", dir)
+		}
+	}
+}
+
+// ── unix socket listener ─────────────────────────────────────────────────────
+
+func TestUnixListenValidation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		cfg := &Config{ListenAddr: "unix:C:\\nf.sock", DeviceRef: "d", Token: "rdev_t"}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "not supported on Windows") {
+			t.Fatalf("err = %v", err)
+		}
+		return
+	}
+	long := "/" + strings.Repeat("a", 110)
+	cases := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"accepted without TLS", Config{ListenAddr: "unix:/run/nf/executor.sock", DeviceRef: "d", Token: "rdev_t"}, ""},
+		// Without a leading "/" it is a host named "unix" with a port, as before.
+		{"relative path is not a socket", Config{ListenAddr: "unix:nf.sock", DeviceRef: "d", Token: "rdev_t"}, "invalid direct listen port"},
+		{"host named unix keeps TCP", Config{ListenAddr: "unix:7900", DeviceRef: "d", Token: "rdev_t", TLSCert: "c", TLSKey: "k"}, ""},
+		{"unclean path", Config{ListenAddr: "unix:/run/../nf.sock", DeviceRef: "d", Token: "rdev_t"}, "must be absolute and clean"},
+		{"too long", Config{ListenAddr: "unix:" + long, DeviceRef: "d", Token: "rdev_t"}, "longer than 103 bytes"},
+		{"TLS does not apply", Config{ListenAddr: "unix:/run/nf.sock", DeviceRef: "d", Token: "rdev_t", TLSCert: "c", TLSKey: "k"}, "do not apply"},
+		{"still needs a token", Config{ListenAddr: "unix:/run/nf.sock", DeviceRef: "d"}, "token is required"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.cfg.Validate()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	cfg := &Config{ListenAddr: "unix:/run/nf.sock"}
+	if path, ok := cfg.ListenUnixPath(); !ok || path != "/run/nf.sock" {
+		t.Fatalf("ListenUnixPath = %q, %v", path, ok)
+	}
+	if _, ok := (&Config{ListenAddr: "unix:7900"}).ListenUnixPath(); ok {
+		t.Fatal("unix:7900 must stay a TCP address")
+	}
+}
+
+func TestListenFileValidation(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "listen.json")
+	valid := Config{ListenAddr: "127.0.0.1:0", ListenFile: file, DeviceRef: "d", Token: "t", ServerURL: ""}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("loopback listener with a listen file: %v", err)
+	}
+	for name, cfg := range map[string]Config{
+		"without --listen": {ListenFile: file, ServerURL: "wss://example.test/ws/device", DeviceRef: "d", Token: "t"},
+		"relative path":    {ListenAddr: "127.0.0.1:0", ListenFile: "listen.json", DeviceRef: "d", Token: "t"},
+		"unix listener":    {ListenAddr: "unix:/tmp/x.sock", ListenFile: file, DeviceRef: "d", Token: "t"},
+		"tls listener":     {ListenAddr: "127.0.0.1:0", ListenFile: file, TLSCert: "c", TLSKey: "k", DeviceRef: "d", Token: "t"},
+	} {
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "listen") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// A long-running executor reconnects with a key rotated since it started.
+func TestReloadTokenRereadsTheTokenFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "device-token")
+	if err := os.WriteFile(path, []byte("rdev_first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadArgs([]string{"--server", "wss://example.test/ws/device", "--device", "d", "--token-file", path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("rdev_rotated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.ReloadToken(); err != nil || cfg.Token != "rdev_rotated" {
+		t.Fatalf("token %q err %v", cfg.Token, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.ReloadToken(); err == nil || cfg.Token != "rdev_rotated" {
+		t.Fatalf("an unreadable file must keep the current key; token %q err %v", cfg.Token, err)
+	}
+	if _, err := LoadArgs([]string{"--server", "wss://example.test/ws/device", "--device", "d", "--token-file", path, "--slot", "2"}); err == nil {
+		t.Fatal("slot must be 0 or 1")
+	}
+}

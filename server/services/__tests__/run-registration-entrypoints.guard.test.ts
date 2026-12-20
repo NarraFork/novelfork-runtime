@@ -11,7 +11,6 @@ const entryNames = new Set([
 ]);
 const recoveryFiles = new Set([
 	"server/services/restart-recovery-service.ts",
-	"server/services/narrator-subagent-recovery.ts",
 	"server/services/update-recovery-service.ts",
 ]);
 function enclosingFunction(node: ts.Node): string {
@@ -134,7 +133,7 @@ test("every production run entry supplies identity or explicitly relies on its o
 					// registered logical run: identity comes from that run's own registration.
 					const checkpointResume =
 						path === "server/services/background-task-service.ts" &&
-						context === "recoverStaleTasksAfterRestart" &&
+						context === "recoverStaleTaskPages" &&
 						name === "startNarratorRun" &&
 						/resumeRunId: task\.logicalRunId/.test(args[0]?.getText(file) ?? "") &&
 						/recovered: true/.test(args[0]?.getText(file) ?? "");

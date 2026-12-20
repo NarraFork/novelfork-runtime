@@ -10,6 +10,7 @@ import type { LocalizedValue } from "@shared/i18n-locales";
 import type { SubagentModelInheritance } from "@shared/model-inheritance";
 import type { NarratorVisibility, NarratorWriteAudience } from "@shared/narrator-access";
 import type { RowBlock } from "@shared/narrator-blocks/message-blocks";
+import type { NarratorRoundsPage } from "@shared/narrator-rounds";
 import type { ReasoningTranslationFields } from "@shared/reasoning-translation";
 import type { StorageCategoryKey } from "@shared/storage-categories";
 import type { SubagentNestedSummary } from "@shared/subagent-nested";
@@ -36,90 +37,6 @@ export type ChangelogEntry = {
 	version: string;
 	date: string;
 } & LocalizedValue<string>;
-
-/**
- * One OpenCode Go plan window (5-hour rolling / weekly / monthly) as cached by
- * the server. `percent` is how much of the window is already USED; the status bar
- * converts it to the "remaining" convention the other quota indicators use.
- */
-export interface OpencodeUsageWindow {
-	status: "ok" | "rate-limited" | null;
-	percent: number | null;
-	/** ISO timestamp when the window refills. The windows are not calendar periods. */
-	resetsAt: string | null;
-	/** Absolute amounts in the plan's units, only when upstream reported both. */
-	used?: number | null;
-	limit?: number | null;
-}
-
-/**
- * Per-provider OpenCode Go usage cache entry.
- *
- * `GET /api/opencode/usages` is readable by any signed-in user, but the upstream error text
- * is not: it describes the deployment's own provider account rather than the requesting
- * user's allowance, so the server sends `error` only to admins and everyone else gets
- * `hasError`. Both fields are optional here because a given response carries exactly one of
- * them — read them through `opencodeUsageFailed()` rather than testing `error` directly, or a
- * non-admin's failed fetch reads as a successful one whose numbers are merely stale.
- */
-export interface OpencodeUsageCache {
-	rolling: OpencodeUsageWindow | null;
-	weekly: OpencodeUsageWindow | null;
-	monthly: OpencodeUsageWindow | null;
-	/** Pay-as-you-go fallback balance, when upstream reports one. */
-	balance?: number | null;
-	generation: string;
-	fetchedAt: number;
-	/** Admin-only: the upstream failure text. Absent for non-admins. */
-	error?: string | null;
-	/** Non-admin substitute for `error`: that it failed, without saying how. */
-	hasError?: boolean;
-}
-
-/** Per-provider official DeepSeek balance; errors are redacted for non-admins. */
-export interface DeepSeekBalanceCache {
-	generation: string;
-	isAvailable: boolean | null;
-	balanceInfos: Array<{
-		currency: string;
-		totalBalance: string;
-		grantedBalance: string;
-		toppedUpBalance: string;
-	}>;
-	fetchedAt: number;
-	error?: string | null;
-	hasError?: boolean;
-}
-
-/** One Kimi usage window (5-hour / weekly / monthly) as cached by the server. */
-export interface KimiUsageWindow {
-	used: number | null;
-	limit: number | null;
-	remaining: number | null;
-	resetTime: string | null;
-}
-
-/**
- * Per-provider Kimi (kimi.com / kimi.ai) usage cache entry.
- *
- * `GET /api/kimi/usages` is readable by any signed-in user, but the upstream error text
- * is not: it is verbatim provider output about the deployment's own account and can
- * contain a key fragment or an internal URL, so the server sends `error` only to admins
- * and everyone else gets `hasError`. Both fields are optional here because a given
- * response carries exactly one of them — read them through `kimiUsageFailed()` rather
- * than testing `error` directly, or a non-admin's failed fetch reads as a successful one.
- */
-export interface KimiUsageCache {
-	fiveHour: KimiUsageWindow | null;
-	weekly: KimiUsageWindow | null;
-	monthly: KimiUsageWindow | null;
-	extraWindows: Array<{ label: string } & KimiUsageWindow>;
-	fetchedAt: number;
-	/** Admin-only: the upstream failure text. Absent for non-admins. */
-	error?: string | null;
-	/** Non-admin substitute for `error`: that it failed, without saying how. */
-	hasError?: boolean;
-}
 
 /**
  * How a third-party component reaches the user — which is what determines our
@@ -670,13 +587,6 @@ export interface SubagentActivitySummary {
 	latestToolCalls: SubagentToolCallHeader[];
 	/** Bounded file-change summary projected for the child activity card. */
 	fileChanges?: SubagentFileChanges;
-	/**
-	 * The child is TAKEN OVER by the user (the parent's call is blocked until the
-	 * user stops it). Carried on the snapshot because the snapshot is the reconnect
-	 * catch-up channel — without it, a client reconnecting mid-takeover would keep
-	 * rendering a plain "running" card.
-	 */
-	takenOver?: boolean;
 	/** The helpers this child launched itself (its one nested level); absent when none. */
 	nested?: SubagentNestedSummary;
 }
@@ -768,18 +678,6 @@ export interface BaseContentBlock extends ReasoningTranslationFields {
 	/** Accepted/queued Send receipts; message location must confirm persistence. */
 	_sendDeliveryTargets?: import("@shared/communication-tool").SendDeliveryTarget[];
 	_sendDeliveryTargetCount?: number;
-	/**
-	 * The subagent this call is waiting on is currently TAKEN OVER by the user, so
-	 * the call is blocked until the takeover is stopped.
-	 *
-	 * Server-DERIVED runtime state (`TAKEN_OVER_FIELD` in
-	 * server/services/await-agent-resolution.ts), deliberately kept out of
-	 * `_metadata`: it must not reach the detail classifier, which would turn it into
-	 * an extra row and grow the card. Painted as a badge in the already-fixed header
-	 * row instead. Takeover authority is in-memory server-side, so this flag simply
-	 * stops appearing after a restart.
-	 */
-	_takenOver?: boolean;
 	/** Client-only live block: this body existed in an accepted catch-up snapshot. */
 	_streamAnimSnapshotEpoch?: number;
 	/** Source citations on assistant text blocks, indexed against `text`. */
@@ -831,8 +729,6 @@ export interface ToolCallRecord {
 	createdAt?: string | number | null;
 	/** Lightweight latest activity for Agent/Task/Send subagent cards. */
 	_subagentActivity?: SubagentActivitySummary;
-	/** See `BaseContentBlock._takenOver`. */
-	_takenOver?: boolean;
 }
 
 export type PathFlavor = "posix" | "windows";
@@ -1058,6 +954,7 @@ export interface BufferedMessageEditLease {
 }
 
 export interface BufferMessageSummary {
+	hasComposerDocument?: boolean;
 	/** Content-only revision, when supplied by a revision-aware server. */
 	contentRevision?: number;
 	/** Mailbox control row id; this remains the id used by edit/remove/retry APIs. */
@@ -1067,6 +964,8 @@ export interface BufferMessageSummary {
 	/** Optional delivery identity for matching a canonical row. */
 	deliveryId?: string | null;
 	state?: "queued" | "failed";
+	/** Reserved control-command target: only retry or removal is allowed. */
+	retryOnly?: boolean;
 	error?: string | null;
 	text: string;
 	bufferedAt: string;
@@ -1202,6 +1101,8 @@ export interface PretextDocumentPageResult {
 	/** More rows exist older than this page (drives reverse infinite scroll). */
 	hasPrev: boolean;
 	messageVersion: number;
+	/** Initial round index included on tail loads (beforeSeq/afterSeq omitted). */
+	rounds?: NarratorRoundsPage;
 }
 
 export interface HistoryRecoveryCandidate {

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { MantineProvider, Menu } from "@mantine/core";
 import type { SubagentModelInheritance } from "@shared/model-inheritance";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import i18next, { type i18n } from "i18next";
 import { parseHTML } from "linkedom";
 import { act } from "react";
@@ -16,6 +17,7 @@ import narratorLocale from "../../../locales/en/narrator.json";
 import settingsLocale from "../../../locales/en/settings.json";
 import narratorZhLocale from "../../../locales/zh-CN/narrator.json";
 import { ModelMenuItems } from "./ModelMenuItems";
+import { PaginatedModelMenuItems } from "./PaginatedModelMenuItems";
 
 const aggregations: ModelAggregation[] = [
 	{ id: "group", name: "Group", routingMode: "priority", models: ["a:one", "a:two"] },
@@ -250,6 +252,314 @@ async function typeFilter(text: string, placeholder = narratorLocale.modelFilter
 		input.dispatchEvent(new window.Event("keyup", { bubbles: true }));
 	});
 }
+
+test("paginated menu gates reads, pages by gesture, and waits for Chinese composition", async () => {
+	const originalFetch = globalThis.fetch;
+	const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+	const calls: URL[] = [];
+	localStorage.getItem = (key: string) => (key === "narrafork_token" ? "menu-actor" : null);
+	globalThis.fetch = (async (url: unknown) => {
+		const parsed = new URL(String(url), "http://test");
+		calls.push(parsed);
+		return Response.json({
+			revision: "one",
+			items: [{ value: "auto:x", label: "X", modelId: "x", sourceCount: 2 }],
+			nextCursor: "next",
+			hasMore: true,
+		});
+	}) as unknown as typeof fetch;
+	const flush = async (ms = 0) => {
+		await act(async () => {
+			await new Promise((resolve) => setTimeout(resolve, ms));
+		});
+		await act(async () => {
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		});
+	};
+	const mount = async (opened: boolean) => {
+		await act(async () =>
+			root.render(
+				<QueryClientProvider client={qc}>
+					<MantineProvider env="test">
+						<I18nextProvider i18n={instance}>
+							<Menu opened>
+								<PaginatedModelMenuItems
+									opened={opened}
+									currentModel="outside:first-page"
+									onSelect={() => {}}
+								/>
+							</Menu>
+						</I18nextProvider>
+					</MantineProvider>
+				</QueryClientProvider>,
+			),
+		);
+		await flush();
+	};
+	try {
+		await mount(false);
+		expect(calls).toHaveLength(0);
+		await mount(true);
+		expect(calls).toHaveLength(1);
+		await flush();
+		expect(calls).toHaveLength(1);
+		const next = Array.from(host.querySelectorAll("button")).find(
+			(row) => row.textContent === narratorLocale.contextComposition.loadMore,
+		);
+		if (!next) throw new Error("missing next page button");
+		await act(async () => next.click());
+		await flush();
+		expect(calls).toHaveLength(2);
+		expect(calls[1].searchParams.get("cursor")).toBe("next");
+		const input = host.querySelector<HTMLInputElement>("input");
+		if (!input) throw new Error("missing filter");
+		const propsKey = Object.keys(input).find((key) => key.startsWith("__reactProps$"));
+		if (!propsKey) throw new Error("missing input handlers");
+		const props = (
+			input as unknown as Record<
+				string,
+				{
+					onCompositionStart: () => void;
+					onCompositionEnd: (event: { currentTarget: HTMLInputElement }) => void;
+				}
+			>
+		)[propsKey];
+		await act(async () => props.onCompositionStart());
+		await typeFilter("中文");
+		await flush(200);
+		expect(calls).toHaveLength(2);
+		await act(async () => props.onCompositionEnd({ currentTarget: input }));
+		await flush(200);
+		expect(calls).toHaveLength(3);
+		expect(calls[2].searchParams.get("q")).toBe("中文");
+		expect(calls[2].searchParams.has("cursor")).toBe(false);
+		await mount(false);
+		await qc.invalidateQueries({ queryKey: ["model-catalog", "options"] });
+		await flush();
+		expect(calls).toHaveLength(3);
+	} finally {
+		await act(async () => root.render(null));
+		qc.clear();
+		globalThis.fetch = originalFetch;
+	}
+});
+
+test("paginated aggregation members preserve pins and never mix their cursors with auto sources", async () => {
+	const originalFetch = globalThis.fetch;
+	const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+	const calls: URL[] = [];
+	const choices: string[] = [];
+	const promoted: string[] = [];
+	const defaulted: string[] = [];
+	const summarized: string[] = [];
+	const details: ModelOption[] = [];
+	localStorage.getItem = (key: string) => (key === "narrafork_token" ? "menu-actor" : null);
+	globalThis.fetch = (async (url: unknown) => {
+		const parsed = new URL(String(url), "http://test");
+		calls.push(parsed);
+		const agg = parsed.searchParams.get("aggregationId");
+		const source = parsed.searchParams.get("sourceModelId");
+		const next = parsed.searchParams.get("cursor") === "group-next";
+		return Response.json({
+			revision: "one",
+			items: agg
+				? [
+						{
+							value: `__agg__:${agg}:${next ? "b:two" : "relay:model"}`,
+							concreteValue: next ? "b:two" : "relay:model",
+							label: next ? "Two" : "One",
+							provider: next ? "b" : "a",
+						},
+						...(!next
+							? [
+									{
+										value: `__agg__:${agg}:codex:locked`,
+										label: "Locked",
+										provider: "codex",
+										available: false,
+									},
+									{
+										value: `__agg__:${agg}:auto:nested`,
+										concreteValue: "auto:nested",
+										label: "Nested",
+										provider: "auto",
+									},
+								]
+							: []),
+					]
+				: source
+					? [{ value: "c:x", label: "Source X", provider: "c", available: false }]
+					: [
+							{
+								value: "__agg__:group",
+								label: "Group",
+								provider: "__agg__",
+								aggregationId: "group",
+								memberCount: 2,
+							},
+							{ value: "auto:x", label: "X", modelId: "x", sourceCount: 1 },
+							{ value: "plain:model", label: "Plain", provider: "plain" },
+						],
+			nextCursor: agg && !next ? "group-next" : null,
+			hasMore: !!agg && !next,
+		});
+	}) as unknown as typeof fetch;
+	const flush = async () => {
+		for (let i = 0; i < 4; i++)
+			await act(async () => {
+				await new Promise((resolve) => setTimeout(resolve, 0));
+			});
+	};
+	const mount = async (opened: boolean) => {
+		await act(async () =>
+			root.render(
+				<QueryClientProvider client={qc}>
+					<MantineProvider env="test">
+						<I18nextProvider i18n={instance}>
+							<Menu opened>
+								<PaginatedModelMenuItems
+									opened={opened}
+									currentModel="__agg__:group:hidden:pin"
+									onSelect={(value) => choices.push(value)}
+									onSetAsDefaultModel={(value) => {
+										promoted.push(value);
+										defaulted.push(value);
+									}}
+									onSetAsSummaryModel={(value) => {
+										promoted.push(value);
+										summarized.push(value);
+									}}
+									onShowPrice={(model) => details.push(model)}
+								/>
+							</Menu>
+						</I18nextProvider>
+					</MantineProvider>
+				</QueryClientProvider>,
+			),
+		);
+		await flush();
+	};
+	const click = async (text: string) => {
+		const target = Array.from(host.querySelectorAll("button")).find(
+			(row) => row.textContent === text,
+		);
+		if (!target) throw new Error(`Missing paginated choice: ${text}`);
+		await act(async () => target.click());
+		await flush();
+	};
+	const openActions = async (text: string) => {
+		const row = Array.from(host.querySelectorAll<HTMLButtonElement>("[data-menu-item]")).find(
+			(item) => item.textContent === text,
+		);
+		const toggle = row?.parentElement?.parentElement?.querySelector<HTMLButtonElement>(
+			`[aria-label="${narratorLocale.modelActions}"]`,
+		);
+		if (!toggle) throw new Error(`Missing actions: ${text}`);
+		await act(async () => toggle.click());
+		await flush();
+	};
+	try {
+		await mount(false);
+		expect(calls).toHaveLength(0);
+		await mount(true);
+		expect(calls).toHaveLength(1);
+		await openActions("Plainplain");
+		await click(narratorLocale.modelTooltip);
+		expect(details.map((row) => row.value)).toEqual(["plain:model"]);
+		await openActions("Group__agg__");
+		expect(
+			Array.from(host.querySelectorAll("button")).some(
+				(row) => row.textContent === narratorLocale.modelTooltip,
+			),
+		).toBe(false);
+		expect(
+			Array.from(host.querySelectorAll("button")).filter(
+				(row) =>
+					row.textContent === narratorLocale.setAsDefaultModel ||
+					row.textContent === narratorLocale.setAsSummaryModel,
+			),
+		).toHaveLength(2);
+		await click("Group__agg__");
+		expect(choices).toEqual(["__agg__:group"]);
+		await click("2");
+		expect(calls).toHaveLength(2);
+		expect(calls[1].searchParams.get("aggregationId")).toBe("group");
+		expect(calls[1].searchParams.has("sourceModelId")).toBe(false);
+		await flush();
+		expect(calls).toHaveLength(2);
+		const blocked = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
+			(row) => row.textContent === "Lockedcodex",
+		);
+		if (!blocked) throw new Error("missing explicitly unavailable aggregation member");
+		expect(blocked.disabled).toBe(true);
+		await act(async () => blocked.click());
+		expect(choices).toEqual(["__agg__:group"]);
+		const actions = blocked.parentElement?.parentElement?.querySelector<HTMLButtonElement>(
+			`[aria-label="${narratorLocale.modelActions}"]`,
+		);
+		if (!actions) throw new Error("missing unavailable member actions");
+		await act(async () => actions.click());
+		await flush();
+		for (const label of [narratorLocale.setAsDefaultModel, narratorLocale.setAsSummaryModel]) {
+			const promote = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
+				(row) => row.textContent === label,
+			);
+			if (!promote) throw new Error("missing promotion action");
+			expect(promote.disabled).toBe(true);
+			await act(async () => promote.click());
+		}
+		expect(promoted).toEqual([]);
+		await openActions("Nestedauto");
+		expect(
+			Array.from(host.querySelectorAll("button")).some(
+				(row) => row.textContent === narratorLocale.modelTooltip,
+			),
+		).toBe(false);
+		await click("Onea");
+		expect(choices.at(-1)).toBe("__agg__:group:relay:model");
+		await openActions("Onea");
+		await click(narratorLocale.setAsDefaultModel);
+		await click(narratorLocale.setAsSummaryModel);
+		await click(narratorLocale.modelTooltip);
+		expect(defaulted).toEqual(["__agg__:group:relay:model"]);
+		expect(summarized).toEqual(["__agg__:group:relay:model"]);
+		expect(details.map((row) => row.value)).toEqual(["plain:model", "relay:model"]);
+		await click(narratorLocale.contextComposition.loadMore);
+		expect(calls).toHaveLength(3);
+		expect(calls[2].searchParams.get("aggregationId")).toBe("group");
+		expect(calls[2].searchParams.get("cursor")).toBe("group-next");
+		// An unchanged empty filter must not schedule a later cursor reset.
+		await act(async () => {
+			await new Promise((resolve) => setTimeout(resolve, 200));
+		});
+		await flush();
+		await click("Twob");
+		expect(choices.at(-1)).toBe("__agg__:group:b:two");
+		await click("back");
+		await click("1");
+		expect(calls).toHaveLength(4);
+		expect(calls[3].searchParams.get("sourceModelId")).toBe("x");
+		expect(calls[3].searchParams.has("aggregationId")).toBe(false);
+		expect(calls[3].searchParams.has("cursor")).toBe(false);
+		await click("Source Xc");
+		expect(choices.at(-1)).toBe("c:x");
+		await openActions("Source Xc");
+		await click(narratorLocale.modelTooltip);
+		expect(details.map((row) => row.value)).toEqual(["plain:model", "relay:model", "c:x"]);
+		await click("back");
+		await click("2");
+		expect(calls).toHaveLength(4); // independently cached first aggregation page
+		await mount(false);
+		await qc.invalidateQueries({ queryKey: ["model-catalog", "options"] });
+		await flush();
+		expect(calls).toHaveLength(4);
+		expect(calls.every((url) => url.pathname === "/api/model-catalog/options")).toBe(true);
+	} finally {
+		await act(async () => root.render(null));
+		qc.clear();
+		globalThis.fetch = originalFetch;
+	}
+});
 
 describe("follow parent selection", () => {
 	test.each([
@@ -620,6 +930,42 @@ describe("opening selection positioning", () => {
 		await flushFrames();
 		expect(dropdown.scrollTop).toBe(Math.max(0, index * 100 - 90));
 	});
+	test("centers the selected row below the sticky search header", async () => {
+		await render("a:two");
+		const dropdown = prepareGeometry();
+		const header = host.querySelector<HTMLElement>("[data-model-menu-header]");
+		if (!header) throw new Error("Missing search header");
+		Object.defineProperty(header, "offsetHeight", { configurable: true, value: 48 });
+		await flushFrames();
+		expect(dropdown.scrollTop).toBe(186);
+	});
+
+	test("uncovers a focused model row behind the sticky search header and sets scrollPaddingTop", async () => {
+		await render("a:two");
+		const dropdown = prepareGeometry();
+		const header = host.querySelector<HTMLElement>("[data-model-menu-header]");
+		if (!header) throw new Error("Missing search header");
+		Object.defineProperty(header, "offsetHeight", { configurable: true, value: 48 });
+		await flushFrames();
+		expect(dropdown.style.scrollPaddingTop).toBe("48px");
+
+		// Simulate focusing a row positioned behind the sticky header while scrolled down.
+		const target = button("One");
+		dropdown.scrollTop = 200;
+		target.getBoundingClientRect = () => ({ top: 120, height: 32 }) as DOMRect;
+		dropdown.getBoundingClientRect = () => ({ top: 100 }) as DOMRect;
+		target.dispatchEvent(new window.Event("focusin", { bubbles: true }));
+		// visibleTop = 100 + 0 + 48 = 148; row at 120 is 28px under the header -> scrollTop 172.
+		expect(dropdown.scrollTop).toBe(172);
+
+		// Focusing the search input inside the header must not scroll the dropdown.
+		const input = header.querySelector("input");
+		if (!input) throw new Error("Missing search input");
+		input.getBoundingClientRect = () => ({ top: 100, height: 32 }) as DOMRect;
+		input.dispatchEvent(new window.Event("focusin", { bubbles: true }));
+		expect(dropdown.scrollTop).toBe(172);
+	});
+
 	test("does not recenter on catalog updates; recenters on reopening", async () => {
 		await render("a:two");
 		const dropdown = prepareGeometry();
@@ -664,6 +1010,20 @@ describe("opening selection positioning", () => {
 });
 
 describe("model filter input", () => {
+	test.each([
+		"model",
+		"provider",
+	] as const)("keeps the search and view controls in a sticky header in %s mode", async (mode) => {
+		await render("a:one", models, true, true, { mode });
+		const header = host.querySelector<HTMLElement>("[data-model-menu-header]");
+		if (!header) throw new Error("Missing search header");
+		expect(header.style.position).toBe("sticky");
+		expect(["0", "0px"]).toContain(header.style.top);
+		expect(header.style.backgroundColor).toBe("var(--mantine-color-body)");
+		expect(header.querySelector("input")).not.toBeNull();
+		expect(header.querySelectorAll("[data-model-menu-mode]")).toHaveLength(2);
+	});
+
 	// Rendered with providerLabels { a: "Provider A", xiaomi: "Xiaomi" }.
 	const filterModels: ModelOption[] = [
 		{ value: "__default__", label: "Follow default", provider: "__default__" },

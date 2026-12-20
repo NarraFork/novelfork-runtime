@@ -19,7 +19,7 @@ import {
 import type { NarratorMsg } from "../narrator-panel-types";
 import { onFontRevisionChange } from "./katex-runtime";
 import type { RenderLod } from "./prepared-block";
-import type { PretextDocumentLoadOptions } from "./pretext-document-loader";
+import type { PretextDocumentInput, PretextDocumentLoadOptions } from "./pretext-document-loader";
 import {
 	captureCoordinatorAnchor,
 	type PretextLayoutBuildOptions,
@@ -27,6 +27,7 @@ import {
 	type PretextLayoutCoordinatorSnapshot,
 } from "./pretext-layout-coordinator";
 import { onPretextSessionChange, pretextSessionEpoch } from "./pretext-session-scope";
+import type { TeamConversationLayoutOptions } from "./team-conversation-transform";
 import type { VListItem } from "./vlist-pipeline";
 import type { ResizePermissionResolver } from "./vlist-resize-permission";
 import { indexWithHeightOverrides } from "./vlist-resize-preview";
@@ -47,6 +48,16 @@ export interface PretextDocumentView {
 export interface UsePretextDocumentOptions {
 	compactAuxiliaryContent?: boolean;
 	enabled?: boolean;
+	/** Stop all document transport while retaining this coordinator/window/anchor. */
+	suspended?: boolean;
+	/**
+	 * 整轮折叠配置。缺省 = 不折叠。
+	 *
+	 * 传进来就参与文档构建：轮折叠会**改变元素序列**（合成 `round-group`），所以
+	 * 它的任何输入变化都必须经 `buildOptions` 触发重建 —— 与 `expandedRows` /
+	 * `isExpanded` 同一契约。
+	 */
+	roundFold?: PretextLayoutBuildOptions["roundFold"];
 	/** DOM readiness is separate from coordinator lifetime: parked panes keep their input. */
 	layoutReady?: boolean;
 	/** Keep the trailing empty reasoning live while the narrator is active. */
@@ -103,6 +114,8 @@ export interface UsePretextDocumentOptions {
 	 * buildPretextDocumentLayout) so a language switch re-measures localized text
 	 * instead of reusing the previous language's cached geometry. */
 	labelsRevision?: string;
+	/** Team page only: chips and dividers (see `buildPretextDocumentLayout`). */
+	teamConversation?: TeamConversationLayoutOptions;
 	resolveToolCategory?: (toolName: string, input?: unknown) => string;
 	resolveToolColor?: (toolName: string, input?: unknown) => string;
 	/** Authoritative header summary (tool-display.getSummary), so truncated inputs
@@ -166,6 +179,8 @@ export interface UsePretextDocumentOptions {
 
 export interface UsePretextDocumentResult {
 	status: PretextLayoutCoordinatorSnapshot["status"];
+	/** The committed canonical window, for host mirrors (geometry preserves identity). */
+	document?: PretextDocumentInput;
 	/**
 	 * PERSISTED messages of the loaded window (never the live streaming row).
 	 *
@@ -198,8 +213,12 @@ export interface UsePretextDocumentResult {
 	scrollTopCorrectionSmoothFollow?: boolean;
 	/** More (older) messages exist above the loaded window. */
 	hasPrev: boolean;
+	/** More (newer) messages exist below the loaded window (detached historical slice). */
+	hasNext: boolean;
 	/** An older-page fetch is in flight. */
 	loadingOlder: boolean;
+	/** A newer-page fetch is in flight. */
+	loadingNewer: boolean;
 	/**
 	 * Smallest loaded top-level seq, or null when nothing is loaded yet.
 	 *
@@ -209,6 +228,8 @@ export interface UsePretextDocumentResult {
 	 * vlist-jump-window).
 	 */
 	oldestLoadedSeq: number | null;
+	/** Largest loaded top-level seq, or null when nothing is loaded yet. */
+	newestLoadedSeq: number | null;
 	/**
 	 * SYNCHRONOUS read of the currently committed window, straight from the
 	 * coordinator.
@@ -221,7 +242,9 @@ export interface UsePretextDocumentResult {
 	 */
 	readWindow: () => {
 		oldestLoadedSeq: number | null;
+		newestLoadedSeq: number | null;
 		hasPrev: boolean;
+		hasNext: boolean;
 		index?: PretextLayoutIndex;
 	};
 
@@ -246,6 +269,17 @@ export interface UsePretextDocumentResult {
 	 * fails, so the jump loop aborts instead of looping on an unchanged window.
 	 */
 	loadOlderAsync: () => Promise<number>;
+	/** Extend a detached historical window downward by one newer page. */
+	loadNewer: () => void;
+	/** Awaitable downward page step for detached windows; resolves with appended count. */
+	loadNewerAsync: () => Promise<number>;
+	/**
+	 * Replace the loaded window directly with a bounded slice around `targetSeq`
+	 * without loading intermediate or tail pages.
+	 */
+	loadAroundAsync: (targetSeq: number) => Promise<boolean>;
+	/** Jump back to the live newest tail window from a detached historical slice. */
+	loadTailAsync: () => Promise<boolean>;
 	/**
 	 * Apply a live tool / reflection / subagent lifecycle patch to the loaded
 	 * document (no refetch, anchor-preserving). Returns true when it changed
@@ -374,6 +408,8 @@ export function usePretextDocument(
 	const latestOptionsRef = useRef(options);
 	latestOptionsRef.current = options;
 	const initialLayoutPendingRef = useRef(true);
+	const resumePendingRef = useRef(false);
+	const sourceRef = useRef(options.loadOptions);
 	const viewRef = useRef({
 		scrollTop: options.scrollTop,
 		viewportHeight: options.viewportHeight,
@@ -431,6 +467,9 @@ export function usePretextDocument(
 			resolvePermissionFormPrediction: options.resolvePermissionFormPrediction,
 			resolvePermissionFormHeight: options.resolvePermissionFormHeight,
 			pinLatestSpecTasks: options.pinLatestSpecTasks,
+			// 整轮折叠：改变元素序列，所以必须进 buildOptions（否则折叠状态变了
+			// 文档不重建，展开/收起点了没反应）。
+			roundFold: options.roundFold,
 			// ⚠️ No `latestSpecTasksToolUseId` here, deliberately. The pinned tasks card
 			// is resolved by `buildPretextDocumentLayout` from the exact message list it
 			// lays out, so it needs no build option and cannot go stale: every event that
@@ -443,8 +482,11 @@ export function usePretextDocument(
 			showTokenUsage: options.showTokenUsage,
 			compactUsageLines: options.compactUsageLines,
 			formatUsageNumber: options.formatUsageNumber,
+			...(options.teamConversation ? { teamConversation: options.teamConversation } : {}),
 		}),
 		[
+			// Team page only: new events or labels re-place the dividers and chips.
+			options.teamConversation,
 			options.keepEmptyReasoningLive,
 			// An outline session's backend arriving unpins its old tasks card: a structural change.
 			options.pinLatestSpecTasks,
@@ -472,6 +514,8 @@ export function usePretextDocument(
 			options.recentMessageIds,
 			options.resolveRecentMessageIds,
 			options.lod,
+			// 折叠配置的每一项都改变元素序列（合成与否、折哪一段），必须触发重建。
+			options.roundFold,
 			options.resolveToolCategory,
 			options.resolveToolColor,
 			options.resolveToolSummary,
@@ -532,14 +576,70 @@ export function usePretextDocument(
 		coordinator?.getSnapshot ?? (() => ({ status: "idle" as const })),
 		coordinator?.getSnapshot ?? (() => ({ status: "idle" as const })),
 	);
+	useLayoutEffect(() => {
+		coordinator?.setSuspended(options.suspended === true);
+	}, [coordinator, options.suspended]);
 	useEffect(() => {
 		if (!coordinator) return;
+		const source = sourceRef.current;
+		const sourceChanged =
+			source?.fetchPage !== options.loadOptions?.fetchPage ||
+			source?.locateMessage !== options.loadOptions?.locateMessage ||
+			source?.refreshWindow !== options.loadOptions?.refreshWindow;
+		sourceRef.current = options.loadOptions;
+		coordinator.setLoadOptions(options.loadOptions);
 		if (previousNarratorRef.current !== narratorId) {
 			restoreRevalidationRef.current = null;
 			previousNarratorRef.current = narratorId;
 			coordinator.reset();
 			initialLayoutPendingRef.current = true;
+		} else if (sourceChanged) {
+			restoreRevalidationRef.current = null;
+			coordinator.cancel();
 		}
+		if (options.suspended) {
+			resumePendingRef.current = true;
+			restoreRevalidationRef.current = null;
+			return;
+		}
+		const revalidate = () => {
+			const entry = { coordinator, narratorId, sessionEpoch: pretextSessionEpoch() };
+			restoreRevalidationRef.current = entry;
+			const current = () =>
+				restoreRevalidationRef.current === entry &&
+				previousNarratorRef.current === narratorId &&
+				!latestOptionsRef.current.suspended &&
+				pretextSessionEpoch() === entry.sessionEpoch;
+			const getView = () =>
+				resolvePretextDocumentView(viewRef.current, latestOptionsRef.current.getCurrentView);
+			void (async () => {
+				try {
+					if (await coordinator.refreshCurrentWindow(getView)) return;
+				} catch {
+					// A mutation/session/suspension owns cancellation. Host errors are retained
+					// and observable; never answer either with a destructive tail fallback.
+					return;
+				}
+				if (!current()) return;
+				const loadOptions = latestOptionsRef.current.loadOptions;
+				if (loadOptions?.refreshWindow || loadOptions?.refreshFailurePolicy === "retain") return;
+				const snapshot = coordinator.getSnapshot();
+				const status = (snapshot.error as { status?: number })?.status;
+				if (status === 401 || status === 403) return;
+				const view = getView();
+				const anchor = snapshot.index ? captureAnchor(snapshot.index, view) : undefined;
+				await coordinator.load(
+					narratorId,
+					latestBuildOptionsRef.current,
+					{ ...loadOptions, forceTailReload: true },
+					anchor,
+					view.viewportHeight,
+					{ forceReload: true },
+				);
+			})().catch(() => {
+				// Errors are retained in the coordinator snapshot.
+			});
+		};
 		// A dock portal can be mounted while parked at width zero. Fetch preloading
 		// continues independently, but adopting/measuring must wait for real geometry.
 		// In particular, do not let restore's build failure evict a valid snapshot.
@@ -556,53 +656,14 @@ export function usePretextDocument(
 			// window with a tail would both discard history and duplicate route preloading.
 			// The bounded read owns its lifecycle independently of layout-effect reruns.
 			if (
+				!sourceChanged &&
 				coordinator.restore(narratorId, buildOptions, options.loadOptions, options.viewportHeight)
 			) {
 				const token = narratorLoadingMetrics.current(narratorId);
 				if (token) narratorLoadingMetrics.mark(token, "cache-restored");
 				lastLodRef.current = options.lod;
-				const entry = { coordinator, narratorId, sessionEpoch: pretextSessionEpoch() };
-				restoreRevalidationRef.current = entry;
-				const current = () =>
-					restoreRevalidationRef.current === entry &&
-					previousNarratorRef.current === narratorId &&
-					pretextSessionEpoch() === entry.sessionEpoch;
-				const getView = () =>
-					resolvePretextDocumentView(viewRef.current, latestOptionsRef.current.getCurrentView);
-				const deadline = performance.now() + 10_000;
-				void (async () => {
-					// Header/width commits can supersede one read without changing narrator.
-					// Retry those cancellations at most three times within ONE shared deadline.
-					for (let attempt = 0; attempt < 3 && current(); attempt++) {
-						const remaining = deadline - performance.now();
-						if (remaining <= 0) break;
-						try {
-							if (await coordinator.refreshCurrentWindow(getView, remaining)) return;
-							break;
-						} catch (error) {
-							if (!current()) return;
-							if ((error as { name?: string })?.name === "AbortError") continue;
-							// Authorization/layout failures remain observable in the snapshot.
-							return;
-						}
-					}
-					if (!current()) return;
-					const snapshot = coordinator.getSnapshot();
-					const status = (snapshot.error as { status?: number })?.status;
-					if (status === 401 || status === 403) return;
-					const view = getView();
-					const anchor = snapshot.index ? captureAnchor(snapshot.index, view) : undefined;
-					await coordinator.load(
-						narratorId,
-						latestBuildOptionsRef.current,
-						{ ...latestOptionsRef.current.loadOptions, forceTailReload: true },
-						anchor,
-						view.viewportHeight,
-						{ forceReload: true },
-					);
-				})().catch(() => {
-					// The load/commit published its error; do not turn it into an unhandled rejection.
-				});
+				resumePendingRef.current = false;
+				revalidate();
 				return;
 			}
 		}
@@ -614,13 +675,28 @@ export function usePretextDocument(
 			lodChanged,
 		);
 		const anchor = current.index ? captureAnchor(current.index, currentView) : undefined;
-		const forceReload = shouldForcePretextDocumentLoad(reloadToken, handledReloadTokenRef.current);
+		const forceReload =
+			sourceChanged || shouldForcePretextDocumentLoad(reloadToken, handledReloadTokenRef.current);
 		if (forceReload) {
 			restoreRevalidationRef.current = null;
 			handledReloadTokenRef.current = reloadToken;
 		} else {
 			const status = (current.error as { status?: number })?.status;
 			if (status === 401 || status === 403) return;
+		}
+		const resumed = resumePendingRef.current;
+		resumePendingRef.current = false;
+		if (current.input && (resumed || (forceReload && options.loadOptions?.refreshWindow))) {
+			// Reconnect/retry on host-owned sources must retain the fixed window too.
+			if (forceReload) coordinator.cancel();
+			try {
+				coordinator.finishResize(buildOptions, currentView, heightOverridesReaderRef.current?.());
+			} catch {
+				// Keep the coordinator's layout diagnostic; canonical refresh may repair it.
+			}
+			lastWidthCommitEpochRef.current = options.widthCommitEpoch;
+			revalidate();
+			return;
 		}
 		if (forceReload || current.status === "loading") {
 			let loadAnchor = anchor;
@@ -716,6 +792,7 @@ export function usePretextDocument(
 		options.getCurrentView,
 		options.loadOptions,
 		options.layoutReady,
+		options.suspended,
 		options.viewportHeight,
 		options.widthCommitEpoch,
 		reloadToken,
@@ -769,6 +846,7 @@ export function usePretextDocument(
 	useEffect(() => {
 		if (!coordinator) return;
 		return onFontRevisionChange(() => {
+			if (latestOptionsRef.current.suspended) return;
 			coordinator.invalidateFontDependentLayout(() => {
 				const view = resolvePretextDocumentView(viewRef.current, options.getCurrentView);
 				return {
@@ -790,6 +868,7 @@ export function usePretextDocument(
 	useEffect(() => {
 		if (!coordinator) return;
 		return onTypographyChange(() => {
+			if (latestOptionsRef.current.suspended) return;
 			coordinator.invalidateFontDependentLayout(() => {
 				const view = resolvePretextDocumentView(viewRef.current, options.getCurrentView);
 				return {
@@ -809,7 +888,12 @@ export function usePretextDocument(
 	useLayoutEffect(() => {
 		// The same numeric correction must be re-applied to each new canvas commit.
 		void snapshot.resizeRevision;
-		if (snapshot.scrollTop == null || !snapshot.scrollTopAnchorKind) return;
+		if (
+			latestOptionsRef.current.suspended ||
+			snapshot.scrollTop == null ||
+			!snapshot.scrollTopAnchorKind
+		)
+			return;
 		options.onScrollTopCorrection?.(
 			snapshot.scrollTop,
 			snapshot.scrollTopAnchorKind,
@@ -830,7 +914,7 @@ export function usePretextDocument(
 	// The view is read LIVE at commit time (after the fetch) so scrolling during
 	// a slow request cannot desync the base scrollTop from the correction.
 	const loadOlderAsync = useCallback(async () => {
-		if (!coordinator) return 0;
+		if (!coordinator || latestOptionsRef.current.suspended) return 0;
 		const current = coordinator.getSnapshot();
 		// `loadingOlder` is NOT a rejection here (unlike the other guards): the
 		// coordinator joins an in-flight page, which is exactly what a caller that
@@ -861,6 +945,52 @@ export function usePretextDocument(
 			// Reported through the snapshot's retained error; paging stays available.
 		});
 	}, [coordinator, loadOlderAsync]);
+	const loadNewerAsync = useCallback(async () => {
+		if (!coordinator || latestOptionsRef.current.suspended) return 0;
+		const current = coordinator.getSnapshot();
+		if (current.status !== "ready" || !current.hasNext) return 0;
+		if (!current.index) return 0;
+		return coordinator.loadNewer(
+			buildOptions,
+			() => {
+				const view = resolvePretextDocumentView(viewRef.current, options.getCurrentView);
+				return {
+					scrollTop: view.scrollTop,
+					pinnedToBottom: view.pinnedToBottom,
+					viewportHeight: view.viewportHeight,
+				};
+			},
+			() => heightOverridesReaderRef.current?.(),
+		);
+	}, [buildOptions, coordinator, options.getCurrentView]);
+	const loadNewer = useCallback(() => {
+		if (!coordinator || coordinator.getSnapshot().loadingNewer) return;
+		void loadNewerAsync().catch(() => {
+			// Reported through the snapshot's retained error; downward paging stays available.
+		});
+	}, [coordinator, loadNewerAsync]);
+	const loadAroundAsync = useCallback(
+		async (targetSeq: number) => {
+			if (!coordinator || latestOptionsRef.current.suspended) return false;
+			const view = resolvePretextDocumentView(viewRef.current, options.getCurrentView);
+			const next = await coordinator.loadAround(targetSeq, buildOptions, view.viewportHeight);
+			return next.status === "ready" && (next.input?.messages.length ?? 0) > 0;
+		},
+		[buildOptions, coordinator, options.getCurrentView],
+	);
+	const loadTailAsync = useCallback(async () => {
+		if (!coordinator || !narratorId || latestOptionsRef.current.suspended) return false;
+		const view = resolvePretextDocumentView(viewRef.current, options.getCurrentView);
+		const next = await coordinator.load(
+			narratorId,
+			buildOptions,
+			{ ...latestOptionsRef.current.loadOptions, forceTailReload: true },
+			undefined,
+			view.viewportHeight,
+			{ forceReload: true },
+		);
+		return next.status === "ready";
+	}, [buildOptions, coordinator, narratorId, options.getCurrentView]);
 	// The view is read LIVE at patch time (same contract as loadOlder) so a scroll
 	// in flight cannot desync the captured anchor from the applied correction.
 	const applyLivePatch = useCallback<UsePretextDocumentResult["applyLivePatch"]>(
@@ -879,13 +1009,15 @@ export function usePretextDocument(
 		const current = coordinator?.getSnapshot();
 		return {
 			oldestLoadedSeq: current?.input?.oldestLoadedSeq ?? null,
+			newestLoadedSeq: current?.input?.newestLoadedSeq ?? null,
 			hasPrev: current?.hasPrev ?? false,
+			hasNext: current?.hasNext ?? false,
 			index: current?.index,
 		};
 	}, [coordinator]);
 	const appendMessage = useCallback(
 		(message: TreeMessage) =>
-			coordinator?.appendMessage(message, options.isSubagent === true, () => {
+			coordinator?.appendMessage(message, () => {
 				const view = resolvePretextDocumentView(viewRef.current, options.getCurrentView);
 				return {
 					scrollTop: view.scrollTop,
@@ -893,14 +1025,14 @@ export function usePretextDocument(
 					viewportHeight: view.viewportHeight,
 				};
 			}) ?? false,
-		[coordinator, options.getCurrentView, options.isSubagent],
+		[coordinator, options.getCurrentView],
 	);
 	// Same live-view contract as appendMessage: the anchor is captured from the
 	// CURRENT scroll position at insert time, so a scroll in flight cannot desync
 	// it from the correction that follows.
 	const upsertMessage = useCallback(
 		(message: TreeMessage) =>
-			coordinator?.upsertMessage(message, options.isSubagent === true, () => {
+			coordinator?.upsertMessage(message, () => {
 				const view = resolvePretextDocumentView(viewRef.current, options.getCurrentView);
 				return {
 					scrollTop: view.scrollTop,
@@ -908,7 +1040,7 @@ export function usePretextDocument(
 					viewportHeight: view.viewportHeight,
 				};
 			}) ?? false,
-		[coordinator, options.getCurrentView, options.isSubagent],
+		[coordinator, options.getCurrentView],
 	);
 	const refreshAskInPassing = useCallback(
 		() =>
@@ -1010,6 +1142,7 @@ export function usePretextDocument(
 	);
 	return {
 		status: snapshot.status,
+		document: snapshot.input,
 		messages: snapshot.input?.messages ?? EMPTY_MESSAGES,
 		streamingMessage: snapshot.streamingMessage ?? null,
 		messageVersion: snapshot.input?.messageVersion,
@@ -1027,8 +1160,11 @@ export function usePretextDocument(
 		scrollTopCorrectionKind: snapshot.scrollTopAnchorKind,
 		scrollTopCorrectionSmoothFollow: snapshot.scrollTopSmoothFollow,
 		hasPrev: snapshot.hasPrev ?? false,
+		hasNext: snapshot.hasNext ?? false,
 		loadingOlder: snapshot.loadingOlder ?? false,
+		loadingNewer: snapshot.loadingNewer ?? false,
 		oldestLoadedSeq: snapshot.input?.oldestLoadedSeq ?? null,
+		newestLoadedSeq: snapshot.input?.newestLoadedSeq ?? null,
 		readWindow,
 
 		error: snapshot.error,
@@ -1036,6 +1172,10 @@ export function usePretextDocument(
 		refreshAskInPassing,
 		loadOlder,
 		loadOlderAsync,
+		loadNewer,
+		loadNewerAsync,
+		loadAroundAsync,
+		loadTailAsync,
 		applyLivePatch,
 		setStreamingMessage,
 		appendMessage,

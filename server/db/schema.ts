@@ -30,7 +30,7 @@ import type {
 	FileChangeState,
 } from "@shared/file-change-protocol";
 import { DEFAULT_LOCALE, type Locale } from "@shared/i18n-locales";
-import type { NotificationLink } from "@shared/notification-center";
+import type { NotificationKind, NotificationLink } from "@shared/notification-center";
 import type { LinkTarget, TaskStatus } from "@shared/outline";
 import type {
 	OutlineDigestCounts,
@@ -337,6 +337,19 @@ export const narrators = sqliteTable(
 		/** ModelTrace 舱的不透明绑定键；NULL 表示还没有收编。 */
 		modeltraceKey: text("modeltrace_key"),
 		title: text("title"),
+		/**
+		 * `slugifyTaskAlias(title)`, stored so alias occupancy can probe one candidate
+		 * name with an index. Null when the title has no slug. Writes and the startup
+		 * backfill keep it equal to the slug the resolver computes in JS, including
+		 * titles that were stored before this column existed.
+		 */
+		titleSlug: text("title_slug"),
+		/**
+		 * The persisted `subagent-alias:` selector, copied out of `traits` so a
+		 * candidate lookup is an index equality. Empty string means the row was
+		 * checked and has no alias. Null means not backfilled yet.
+		 */
+		aliasSelector: text("alias_selector"),
 		inheritMode: text("inherit_mode", { enum: ["full", "compressed", "fresh"] })
 			.notNull()
 			.default("fresh"),
@@ -764,6 +777,17 @@ export const narrators = sqliteTable(
 		index("idx_narrators_background_parent_created")
 			.on(table.parentNarratorId, table.createdAt, table.id)
 			.where(sql`"is_background" = 1`),
+		// Candidate alias lookup: one parent + one slug, not a scan of every child.
+		index("idx_narrators_parent_title_slug")
+			.on(table.parentNarratorId, table.titleSlug)
+			.where(sql`"parent_narrator_id" IS NOT NULL AND "title_slug" IS NOT NULL`),
+		index("idx_narrators_parent_alias_selector")
+			.on(table.parentNarratorId, table.aliasSelector)
+			.where(sql`"parent_narrator_id" IS NOT NULL AND "alias_selector" IS NOT NULL`),
+		// Send/Await/Watch page only the addressable team, skipping archived history.
+		index("idx_narrators_addressable_parent_created")
+			.on(table.parentNarratorId, table.createdAt, table.id)
+			.where(sql`"parent_narrator_id" IS NOT NULL AND "status" IN ('idle', 'working', 'waiting')`),
 	],
 );
 
@@ -2142,6 +2166,23 @@ export const narratorToolContinuations = sqliteTable(
 );
 
 // === terminals ===
+/**
+ * Executor sessions NarraFork still has to stop and release on a device
+ * (`session.kill { release: true }`): written before a remote terminal's local
+ * close or exit is final, and removed only once the executor confirms (or reports
+ * the session unknown). Independent of the terminal row, so deleting a terminal,
+ * restarting NarraFork or an offline device can never orphan a remote shell.
+ */
+export const executorSessionCleanups = sqliteTable(
+	"executor_session_cleanups",
+	{
+		deviceId: text("device_id").notNull(),
+		sessionId: text("session_id").notNull(),
+		createdAt: text("created_at").notNull(),
+	},
+	(table) => [primaryKey({ columns: [table.deviceId, table.sessionId] })],
+);
+
 export const terminals = sqliteTable(
 	"terminals",
 	{
@@ -2161,6 +2202,12 @@ export const terminals = sqliteTable(
 		dtachSocket: text("dtach_socket"),
 		/** Remote executor device this terminal runs on. null → local server. */
 		deviceId: text("device_id"),
+		/**
+		 * Durable executor session (`session.durable.v1`) backing a remote terminal.
+		 * Set: the shell outlives NarraFork and device reconnects, and is resumed by
+		 * id. NULL: a local terminal or a legacy `pty.open` remote terminal.
+		 */
+		executorSessionId: text("executor_session_id"),
 		status: text("status", { enum: ["running", "exited"] })
 			.notNull()
 			.default("running"),
@@ -2411,6 +2458,12 @@ export const userPreferences = sqliteTable("user_preferences", {
 	ctrlEnterQueueMode: text("ctrl_enter_queue_mode", { enum: ["turn", "tool", "interrupt"] })
 		.notNull()
 		.default("tool"),
+	// Plain-text pasted into the composer above this many characters becomes a text-file
+	// attachment instead of inline body text. 0 disables the conversion; the range lives in
+	// `@shared/composer-paste` so the composer and the validator cannot disagree.
+	// The default is a literal here (not the shared constant): the PostgreSQL schema
+	// transpiler only maps literal defaults.
+	composerPasteAttachmentChars: integer("composer_paste_attachment_chars").notNull().default(5_000),
 	// Setup wizard
 	setupWizardCompleted: integer("setup_wizard_completed", { mode: "boolean" })
 		.notNull()
@@ -2650,7 +2703,7 @@ export const userRecentTabs = sqliteTable(
 		tabKey: text("tab_key").notNull(),
 		section: text("section", { enum: ["projects", "work"] }).notNull(),
 		type: text("type", {
-			enum: ["chapter", "narrator", "project", "workspace", "subagent", "group", "folder"],
+			enum: ["chapter", "narrator", "project", "workspace", "subagent", "group", "folder", "team"],
 		}).notNull(),
 		entityId: text("entity_id").notNull(),
 		narratorId: text("narrator_id"),
@@ -2679,6 +2732,11 @@ export const userRecentTabs = sqliteTable(
 		 * not fully expanded. NULL means the client default.
 		 */
 		folderPreviewCount: integer("folder_preview_count"),
+		/**
+		 * `type = "team"` rows only: the team's project, for the team page's link. Written by the
+		 * server from `project_teams` (a team never changes project); NULL for every other type.
+		 */
+		projectId: text("project_id"),
 		title: text("title").notNull(),
 		subtitle: text("subtitle"),
 		status: text("status"),
@@ -3980,6 +4038,37 @@ export const narratorBufferedMessages = sqliteTable(
 	],
 );
 
+/** One explicit message task per original recipient message. Both message IDs are stable
+ * identities, not mailbox row IDs or FKs: queue GC and history edits must not reopen or
+ * erase tasks. Only deletion of a participating narrator ends this record's lifetime. */
+export const agentMessageTasks = sqliteTable(
+	"agent_message_tasks",
+	{
+		sourceInboxId: text("source_inbox_id").primaryKey(),
+		senderId: text("sender_id")
+			.notNull()
+			.references(() => narrators.id, { onDelete: "cascade" }),
+		recipientId: text("recipient_id")
+			.notNull()
+			.references(() => narrators.id, { onDelete: "cascade" }),
+		text: text("text").notNull(),
+		createdAt: text("created_at").notNull(), // Source message time as UTC ISO 8601 (millisecond precision).
+		receiptInboxId: text("receipt_inbox_id"),
+	},
+	(table) => [
+		uniqueIndex("idx_amt_receipt").on(table.receiptInboxId),
+		index("idx_amt_sender").on(table.senderId, table.createdAt, table.sourceInboxId),
+		index("idx_amt_recipient").on(table.recipientId, table.createdAt, table.sourceInboxId),
+		// Bound the context lookup even when an endpoint has a long history of closed tasks.
+		index("idx_amt_open_sender")
+			.on(table.senderId, table.createdAt, table.sourceInboxId)
+			.where(sql`"receipt_inbox_id" IS NULL`),
+		index("idx_amt_open_recipient")
+			.on(table.recipientId, table.createdAt, table.sourceInboxId)
+			.where(sql`"receipt_inbox_id" IS NULL`),
+	],
+);
+
 /** Bounded notification slots: reserved rows have no arrival sequence or content. */
 export const runtimePublicationOutbox = sqliteTable(
 	"runtime_publication_outbox",
@@ -4259,6 +4348,24 @@ export const backgroundTasks = sqliteTable(
 		executionAttempt: integer("execution_attempt"),
 		alias: text("alias"),
 		title: text("title"),
+		/**
+		 * Watch rows: the execution principal that registered the observation. Restart
+		 * re-attachment re-authorizes as this identity; NULL (legacy or unknown) never
+		 * re-attaches.
+		 */
+		principalJson: text("principal_json", { mode: "json" }).$type<{ userId: string | null }>(),
+		/**
+		 * A remote background Bash running in a durable executor session
+		 * (`session.exec.v1`). Written before the session is opened, so a restarted
+		 * server can re-attach to it (or stop it) instead of reporting it lost.
+		 */
+		executorSessionJson: text("executor_session_json", { mode: "json" }).$type<{
+			deviceId: string;
+			sessionId: string;
+			/** Wall-clock budget from `startedAt`; absent means none. */
+			timeoutMs?: number;
+			startedAt: string;
+		}>(),
 		output: text("output"),
 		outputBytes: integer("output_bytes").notNull().default(0),
 		outputTruncated: integer("output_truncated", { mode: "boolean" }).notNull().default(false),
@@ -4282,6 +4389,14 @@ export const backgroundTasks = sqliteTable(
 		// Without it a parent with hundreds of tasks sorts its whole history on every
 		// page request.
 		index("idx_bg_tasks_parent_created").on(table.parentNarratorId, table.createdAt, table.id),
+		// Latest task for one alias: occupancy reads that single row, not the alias's history.
+		index("idx_bg_tasks_parent_alias")
+			.on(table.parentNarratorId, table.alias, table.createdAt)
+			.where(sql`"alias" IS NOT NULL`),
+		// In-progress aliases only, so a candidate probe never walks finished rows.
+		index("idx_bg_tasks_parent_live_alias")
+			.on(table.parentNarratorId, table.alias)
+			.where(sql`"alias" IS NOT NULL AND "status" IN ('running', 'paused')`),
 	],
 );
 
@@ -6532,6 +6647,10 @@ export const scheduledTasks = sqliteTable(
 		runContext: text("run_context", { enum: ["standalone", "project"] })
 			.notNull()
 			.default("standalone"),
+		// Execution device (null → this server, the same convention as
+		// `narrators.default_device_id`). A remote id makes `cwd` a path on THAT machine,
+		// which is why it is checked against the device's own grammar at run time.
+		deviceId: text("device_id"),
 		// Working directory (null → the project directory in project mode, else home).
 		cwd: text("cwd"),
 		// project mode: target project.
@@ -7058,16 +7177,16 @@ export const notifications = sqliteTable(
 		userId: text("user_id")
 			.notNull()
 			.references(() => users.id, { onDelete: "cascade" }),
-		kind: text("kind", { enum: ["chat_message", "permission_request"] }).notNull(),
+		kind: text("kind").$type<NotificationKind>().notNull(),
 		/** Best-effort denormalized filter; null when the source has no project. */
 		projectId: text("project_id"),
-		/** Required for permission_request; chat_message may leave this null. */
+		/** Source session for permission requests and direct subagent notices. */
 		narratorId: text("narrator_id"),
 		title: text("title").notNull(),
 		preview: text("preview").notNull().default(""),
 		/** Deep link snapshot; lists must not recompute it by joining source tables. */
 		linkJson: text("link_json", { mode: "json" }).$type<NotificationLink>().notNull(),
-		/** chat_message → chat_messages.id; permission_request → narrator_tool_calls.id */
+		/** Source message/tool id; direct subagent notices use the Send call (or notice id). */
 		sourceKey: text("source_key").notNull(),
 		status: text("status", { enum: ["unread", "read"] })
 			.notNull()
@@ -7147,6 +7266,58 @@ export const projectTeams = sqliteTable(
  * One unit of team work: one branch and one worktree (P3 creates them). PR / CI / integration
  * columns are deferred with the hosting and integration PRs.
  */
+/** Communication inheritance is separate from historical parent/controller/ACL. */
+export const narratorCommunicationNodes = sqliteTable(
+	"narrator_communication_nodes",
+	{
+		narratorId: text("narrator_id")
+			.primaryKey()
+			.references(() => narrators.id, { onDelete: "cascade" }),
+		parentNarratorId: text("parent_narrator_id").references(() => narrators.id, {
+			onDelete: "set null",
+		}),
+		/** Immutable birth delegator; NULL for ordinary forks and standalone primary sessions. */
+		originalParentNarratorId: text("original_parent_narrator_id").references(() => narrators.id, {
+			onDelete: "set null",
+		}),
+		version: integer("version").notNull().default(1),
+	},
+	(table) => [
+		index("idx_communication_nodes_parent").on(table.parentNarratorId),
+		index("idx_communication_nodes_original_parent").on(table.originalParentNarratorId),
+		check(
+			"ck_communication_nodes_not_self",
+			sql`${table.parentNarratorId} is null or ${table.parentNarratorId} <> ${table.narratorId}`,
+		),
+		check("ck_communication_nodes_version", sql`${table.version} >= 1`),
+	],
+);
+
+/** One exact undirected contact; it never merges or transitively connects domains. */
+export const narratorCommunicationPeers = sqliteTable(
+	"narrator_communication_peers",
+	{
+		id: text("id").primaryKey(),
+		endpointLo: text("endpoint_lo")
+			.notNull()
+			.references(() => narrators.id, { onDelete: "cascade" }),
+		endpointHi: text("endpoint_hi")
+			.notNull()
+			.references(() => narrators.id, { onDelete: "cascade" }),
+		createdBy: text("created_by").references(() => users.id, { onDelete: "set null" }),
+		source: text("source", { enum: ["manual", "admission"] }).notNull(),
+		admissionId: text("admission_id"),
+		messageId: text("message_id"),
+		createdAt: text("created_at").notNull(),
+	},
+	(table) => [
+		uniqueIndex("uq_communication_peers_pair").on(table.endpointLo, table.endpointHi),
+		index("idx_communication_peers_hi").on(table.endpointHi),
+		index("idx_communication_peers_created_by").on(table.createdBy),
+		check("ck_communication_peers_canonical", sql`${table.endpointLo} < ${table.endpointHi}`),
+	],
+);
+
 export const teamWorkItems = sqliteTable(
 	"team_work_items",
 	{
@@ -7154,7 +7325,7 @@ export const teamWorkItems = sqliteTable(
 		teamId: text("team_id")
 			.notNull()
 			.references(() => projectTeams.narratorId, { onDelete: "cascade" }),
-		/** Denormalized for cross-team indexes and the project-level exclusive lock. */
+		/** Denormalized for cross-team indexes. */
 		projectId: text("project_id")
 			.notNull()
 			.references(() => projects.id, { onDelete: "restrict" }),
@@ -7182,8 +7353,6 @@ export const teamWorkItems = sqliteTable(
 		/** Paths changed relative to the merge base (≤ 2,000 entries, ≤ 128 KiB). */
 		changedPathsJson: text("changed_paths_json", { mode: "json" }).$type<string[]>(),
 		changedPathsAtSha: text("changed_paths_at_sha"),
-		/** Project-level exclusive lock key (e.g. migrations); unique per project while set. */
-		exclusiveKey: text("exclusive_key"),
 		/** Optional outline task block (after the outline lands on main). */
 		outlineSpaceId: text("outline_space_id"),
 		outlineBlockId: text("outline_block_id"),
@@ -7196,9 +7365,6 @@ export const teamWorkItems = sqliteTable(
 	(table) => [
 		index("idx_team_work_items_team_state").on(table.teamId, table.state, table.id),
 		index("idx_team_work_items_project_state").on(table.projectId, table.state, table.id),
-		uniqueIndex("uq_team_work_items_exclusive")
-			.on(table.projectId, table.exclusiveKey)
-			.where(sql`"exclusive_key" IS NOT NULL`),
 		// FK covering indexes (SET NULL on resource / narrator / user deletion).
 		index("idx_team_work_items_worktree").on(table.worktreeResourceId),
 		index("idx_team_work_items_worker").on(table.workerNarratorId),
@@ -7216,6 +7382,71 @@ export const teamWorkItems = sqliteTable(
 			"ck_team_work_items_changed_paths_bytes",
 			sql`${table.changedPathsJson} is null or length(cast(${table.changedPathsJson} as blob)) <= 131072`,
 		),
+	],
+);
+
+/**
+ * The holder of one exclusive path of a project (`chapter_settings.teams.exclusivePaths`, one row
+ * per glob a coordinator assigned): only that narrator's file writes may change paths it matches.
+ * A glob without a row has no holder, and every agent write to it is refused. People edit the
+ * globs; a coordinator assigns, transfers and releases holders of its own team
+ * (`teams/team-path-locks.ts`). The row goes with its holder narrator, its team and its project.
+ */
+export const teamPathLocks = sqliteTable(
+	"team_path_locks",
+	{
+		projectId: text("project_id")
+			.notNull()
+			.references(() => projects.id, { onDelete: "cascade" }),
+		/** The glob as the project setting normalizes it (`dir/` is `dir/**`). */
+		pattern: text("pattern").notNull(),
+		holderNarratorId: text("holder_narrator_id")
+			.notNull()
+			.references(() => narrators.id, { onDelete: "cascade" }),
+		teamId: text("team_id")
+			.notNull()
+			.references(() => projectTeams.narratorId, { onDelete: "cascade" }),
+		/** The narrator (coordinator) that assigned it; not a foreign key, like event actors. */
+		assignedBy: text("assigned_by"),
+		assignedAt: text("assigned_at").notNull(),
+	},
+	(table) => [
+		primaryKey({ columns: [table.projectId, table.pattern] }),
+		// FK covering indexes (CASCADE on holder / team deletion), and the holder's own locks.
+		index("idx_team_path_locks_holder").on(table.holderNarratorId),
+		index("idx_team_path_locks_team").on(table.teamId),
+		check("ck_team_path_locks_pattern_length", sql`length(${table.pattern}) between 1 and 200`),
+	],
+);
+
+/**
+ * D: a work item waits for another item of the same team to merge before it may start. Deleting
+ * either item (or the team) deletes the edge. The coordinator sets an item's whole set at once
+ * (`Team` `dependsOn`): at most 20, both ends in `team_id`, no cycles — checked by the service
+ * (`teams/work-item-dependencies.ts`), since a composite key across teams does not transpile to
+ * PostgreSQL here.
+ */
+export const teamWorkItemDependencies = sqliteTable(
+	"team_work_item_dependencies",
+	{
+		itemId: text("item_id")
+			.notNull()
+			.references(() => teamWorkItems.id, { onDelete: "cascade" }),
+		dependsOnItemId: text("depends_on_item_id")
+			.notNull()
+			.references(() => teamWorkItems.id, { onDelete: "cascade" }),
+		teamId: text("team_id")
+			.notNull()
+			.references(() => projectTeams.narratorId, { onDelete: "cascade" }),
+		createdAt: text("created_at").notNull(),
+	},
+	(table) => [
+		primaryKey({ columns: [table.itemId, table.dependsOnItemId] }),
+		// Who depends on an item: the unblock check when it merges, and the drawer's dependents.
+		index("idx_team_work_item_dependencies_target").on(table.dependsOnItemId, table.itemId),
+		// FK covering index (CASCADE on team deletion).
+		index("idx_team_work_item_dependencies_team").on(table.teamId),
+		check("ck_team_work_item_dependencies_self", sql`${table.itemId} <> ${table.dependsOnItemId}`),
 	],
 );
 
@@ -7239,6 +7470,13 @@ export const teamWorkEvents = sqliteTable(
 	(table) => [
 		index("idx_team_work_events_team_created").on(table.teamId, table.createdAt, table.id),
 		index("idx_team_work_events_item_created").on(table.workItemId, table.createdAt, table.id),
+		// The coordinator conversation's dividers read a few kinds per team since a time.
+		index("idx_team_work_events_team_kind_created").on(
+			table.teamId,
+			table.kind,
+			table.createdAt,
+			table.id,
+		),
 		check(
 			"ck_team_work_events_actor_kind",
 			sql`${table.actorKind} in ('person', 'agent', 'system')`,

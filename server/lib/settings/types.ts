@@ -4,6 +4,7 @@
  */
 
 import type { PathFlavor, RuleTargetSelector } from "@server/services/execution-policy/types";
+import type { CustomDangerRule } from "@shared/custom-danger-rules";
 import type { McpLoadingMode } from "@shared/mcp-loading-mode";
 import type { NoProxyRule } from "@shared/proxy-settings";
 import type { RecordingSettings } from "@shared/request-recording";
@@ -698,6 +699,14 @@ export interface NarraForkSettings {
 	clientFingerprint?: {
 		installationId?: string;
 		claudeDeviceId?: string;
+		/**
+		 * Claude Code CLI version presented by the "claude-code" User-Agent mode and
+		 * the official Anthropic billing block (`cc_version`). Absent or invalid means
+		 * the built-in default (`DEFAULT_CLAUDE_CLI_VERSION` in lib/user-agent.ts).
+		 * Exists so a relay that starts demanding a newer CLI can be satisfied from
+		 * the settings page without waiting for a release.
+		 */
+		claudeCliVersion?: string;
 	};
 	/** How credential files (e.g. credentials.json) are stored. See lib/secret-store.ts. */
 	secrets?: {
@@ -882,6 +891,8 @@ export interface NarraForkSettings {
 		dangerReflectionLevel: DangerReflectionLevel;
 		/** Enable danger reflection secondary confirmations for high-risk bypass-permissions operations. */
 		dangerReflectionEnabled: boolean;
+		/** 自定义危险反思规则：命中即按规则等级与提示参与危险判定（与内置取更严重者）。 */
+		dangerReflectionRules?: CustomDangerRule[];
 		/** Skip danger reflection secondary confirmations for operations that are classified as read-only. */
 		dangerSkipReadOnlyConfirmations: boolean;
 		/** Auto-continuation mode: controls whether/when the agent auto-continues after a turn. */
@@ -1022,6 +1033,8 @@ export interface NarraForkSettings {
 		};
 		/** Number of recent user/assistant turns kept after automatic history compact. */
 		autoCompactKeepPairs?: number;
+		/** Automatic retries per compaction, excluding initial requests. -1 = unlimited, 0 = none. */
+		compactMaxRetries: number;
 		/**
 		 * When a narrator has an in-progress context compaction, whether a newly-sent
 		 * user message is QUEUED until the compaction finishes instead of starting a
@@ -1042,6 +1055,12 @@ export interface NarraForkSettings {
 		 * `chapters.treeSnapshotsEnabled`; still migrated on load.
 		 */
 		treeSnapshotsEnabled: boolean;
+		/**
+		 * Local terminals and background commands run in sessions of the local
+		 * executor (they outlive NarraFork restarts and executor upgrades) when it is
+		 * available; otherwise in this process (they don't). Default true.
+		 */
+		localExecutor?: boolean;
 	};
 	/** Independent retention policies. A null horizon never expires historical content. */
 	storageRetention: StorageRetentionSettings;

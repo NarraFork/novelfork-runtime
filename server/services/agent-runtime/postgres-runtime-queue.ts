@@ -1,4 +1,11 @@
 import { mailboxReplyContext } from "@shared/reply-context";
+import {
+	assertCommunicationSendAuthorizedPg,
+	commitUserCommunicationAdmissionPg,
+} from "../narrator-communication/postgres";
+import type { PreparedUserConnections } from "../narrator-communication/service";
+import { RETIRED_AGENT_NOTICE_REASON } from "./mailbox-shared";
+import { assertUserSubmissionReplay, type UserSubmission } from "./user-submission";
 
 /**
  * agent-runtime/postgres-runtime-queue.ts — the PostgreSQL production adapter for the
@@ -91,6 +98,7 @@ import type { BunSQLDatabase } from "drizzle-orm/bun-sql";
 import { WriteConflictError } from "../../db/backend/write-port";
 import { withPgRetry } from "../../db/pg-retry";
 import {
+	agentMessageTasks,
 	backgroundTasks,
 	runtimeAwaitedTerminalConsumptions as consumptions,
 	narratorBufferedMessages as mailbox,
@@ -106,14 +114,17 @@ import { lockPgNarratorRefs, restrictPgNarratorLocks } from "../narrator-refs/po
 import { MAILBOX_LIMITS as L } from "./limits";
 import {
 	AWAITED_TERMINAL_CONSUMED_REASON,
+	assertOpenMessageTask,
 	boundedError,
 	boundedJson,
 	mailboxDedupeKey,
+	mailboxInputSourceKey,
 	pointer,
 	recipientDeletedReceiptPatch,
 	semanticEditReceiptPatch,
 } from "./mailbox-shared";
 import type {
+	MailboxCancelOptions,
 	MailboxClaim,
 	MailboxInput,
 	MailboxState,
@@ -160,6 +171,7 @@ export type PgEnqueueResult =
 
 /** Agent execution receipt the admission must match against `narrator_tool_calls`. */
 export interface PgAgentAdmissionReceipt {
+	messageTask?: import("./mailbox-types").MessageTaskAction;
 	toolCallId: string;
 	attempt: number;
 	narratorId: string;
@@ -170,6 +182,8 @@ export interface PgAgentAdmissionReceipt {
 export interface PgBufferedOrdering {
 	position: "back" | "front";
 	frontOrder: "stack" | "fifo";
+	communication?: PreparedUserConnections;
+	submission?: UserSubmission;
 }
 
 /**
@@ -354,7 +368,10 @@ const pendingStates = ["queued", "claimed", "failed"] as const;
 const now = () => new Date().toISOString();
 const releasedPayload = {
 	text: "",
-	metadataJson: null,
+	// Keep only immutable admission identity after releasing the mutable payload.
+	metadataJson: sql<
+		string | null
+	>`CASE WHEN ${mailbox.kind} = 'user_input' AND ${mailbox.metadataJson}::jsonb ->> 'submissionFingerprint' IS NOT NULL THEN json_build_object('submissionFingerprint', ${mailbox.metadataJson}::jsonb ->> 'submissionFingerprint', 'submissionAttachments', ${mailbox.metadataJson}::jsonb -> 'submissionAttachments')::text ELSE NULL END`,
 	payloadRefJson: null,
 	imagesJson: null,
 	mediaJson: null,
@@ -695,6 +712,7 @@ export function createPostgresRuntimeQueue(
 				.from(narrators)
 				.where(eq(narrators.id, input.sourceNarratorId));
 			if (!source[0]) throw new Error("Mailbox source narrator does not exist");
+			await assertCommunicationSendAuthorizedPg(tx, input.sourceNarratorId, input.narratorId);
 		}
 		const sizes = validatePgInput(input);
 		if (input.kind === "task_notice") {
@@ -739,7 +757,7 @@ export function createPostgresRuntimeQueue(
 				sourceNarratorId: input.kind === "agent_message" ? input.sourceNarratorId : null,
 				sourceToolCallId: input.kind === "agent_message" ? input.sourceToolCallId : null,
 				sourceAttempt: input.kind === "agent_message" ? input.sourceAttempt : null,
-				sourceKey: input.kind !== "user_input" ? input.sourceKey : input.requestKey,
+				sourceKey: mailboxInputSourceKey(input),
 				...sizes,
 				projectedByteSize: input.projectedByteSize,
 				arrivalSeq,
@@ -773,7 +791,14 @@ export function createPostgresRuntimeQueue(
 	async function enqueue(input: MailboxInput): Promise<PgEnqueueResult> {
 		const label = "mailbox.enqueue";
 		try {
-			return await withPgRetry(() => db.transaction((tx) => enqueueSection(tx, input)), { label });
+			return await withPgRetry(
+				() =>
+					db.transaction(
+						(tx) => enqueueSection(tx, input),
+						input.kind === "agent_message" ? { isolationLevel: "serializable" } : undefined,
+					),
+				{ label },
+			);
 		} catch (error) {
 			const translated = translateWriteError(error, label);
 			// Idempotency under a lost acknowledgement: two first acceptances of the same
@@ -827,6 +852,9 @@ export function createPostgresRuntimeQueue(
 		const source = sources[0];
 		if (
 			!source ||
+			receipt.narratorId !== input.sourceNarratorId ||
+			receipt.toolCallId !== input.sourceToolCallId ||
+			receipt.attempt !== input.sourceAttempt ||
 			source.narratorId !== receipt.narratorId ||
 			source.attempt !== receipt.attempt ||
 			source.toolUseId !== receipt.toolUseId ||
@@ -834,7 +862,45 @@ export function createPostgresRuntimeQueue(
 			source.originToolCallId !== null
 		)
 			throw new Error("Agent message execution receipt is stale or missing");
-		return enqueueSection(tx, input);
+		const task = receipt.messageTask;
+		if (task?.kind === "resolve") {
+			const [row] = await tx
+				.select({ receiptInboxId: agentMessageTasks.receiptInboxId })
+				.from(agentMessageTasks)
+				.where(
+					and(
+						eq(agentMessageTasks.sourceInboxId, task.sourceMessageId),
+						eq(agentMessageTasks.recipientId, input.sourceNarratorId),
+						eq(agentMessageTasks.senderId, input.narratorId),
+					),
+				)
+				.for("update");
+			// A distinct retry of an already completed task returns its original receipt
+			// without enqueueSection; it still needs current Send authority.
+			if (row?.receiptInboxId)
+				await assertCommunicationSendAuthorizedPg(tx, input.sourceNarratorId, input.narratorId);
+			assertOpenMessageTask(row);
+		}
+		const result = await enqueueSection(tx, input);
+		if (task && result.status === "accepted") {
+			const id = result.delivery.recipientMessageId;
+			if (!id) throw new Error("Missing reserved recipient message ID");
+			if (task.kind === "assign") {
+				await tx.insert(agentMessageTasks).values({
+					sourceInboxId: id,
+					senderId: input.sourceNarratorId,
+					recipientId: input.narratorId,
+					text: task.text,
+					createdAt: result.delivery.bufferedAt,
+				});
+			} else {
+				await tx
+					.update(agentMessageTasks)
+					.set({ receiptInboxId: id })
+					.where(eq(agentMessageTasks.sourceInboxId, task.sourceMessageId));
+			}
+		}
+		return result;
 	}
 
 	/**
@@ -880,6 +946,13 @@ export function createPostgresRuntimeQueue(
 			priority: ordering.position === "front",
 			seq,
 		});
+		if (accepted.status === "duplicate" && ordering.submission)
+			assertUserSubmissionReplay(accepted.delivery, ordering.submission);
+		if (accepted.status === "accepted" && ordering.communication)
+			await commitUserCommunicationAdmissionPg(tx, ordering.communication, {
+				admissionId: accepted.delivery.id,
+				messageId: accepted.delivery.recipientMessageId ?? undefined,
+			});
 		if (accepted.status === "accepted" && fifoPriority) {
 			// Subagent priority inputs historically preserve FIFO within the priority
 			// group. Publish their order atomically with acceptance, never afterward.
@@ -919,6 +992,8 @@ export function createPostgresRuntimeQueue(
 	): Promise<PgDeliveryConsumptionResult> {
 		const row = await getByDelivery(input.deliveryId, tx);
 		if (!row) return { status: "missing" };
+		if (row.kind === "task_notice" && row.sourceKey === `question-answer:${row.recipientMessageId}`)
+			return { status: "stale" }; // Requires the question service's exact provider-input acknowledgement.
 		if (input.currentRevisionOnly) {
 			if (
 				row.narratorId !== input.recipientNarratorId ||
@@ -1567,6 +1642,9 @@ export function createPostgresRuntimeQueue(
 			.for("update", { skipLocked: true });
 		const row = heads[0];
 		if (!row) return { status: "empty" };
+		// Move a retired Agent event to a negative mailbox receipt: no model/UI body,
+		// no wake, and no permanent reservation against Bash/transfer capacity.
+		const retired = producerKind === "agent";
 		const recipient = await tx
 			.select({ id: narrators.id })
 			.from(narrators)
@@ -1583,25 +1661,28 @@ export function createPostgresRuntimeQueue(
 			.from(mailbox)
 			.where(and(eq(mailbox.narratorId, recipientId), eq(mailbox.dedupeKey, row.dedupeKey)));
 		if (!duplicate[0]) {
-			if (!(await mailboxHasCapacityPg(tx, recipientId, "task_notice", producerKind)))
+			if (!retired && !(await mailboxHasCapacityPg(tx, recipientId, "task_notice", producerKind)))
 				return { status: "full" };
 			if (row.arrivalSeq == null) throw new Error("Pending event has no arrival sequence");
-			const metadataJson = boundedJson(
-				{
-					producerKind,
-					taskId: row.taskId,
-					logicalRunId: row.logicalRunId,
-					eventKind: row.eventKind,
-					resultRef: row.resultRef,
-				},
-				L.publicationBytes,
-			);
+			const metadataJson = retired
+				? null
+				: boundedJson(
+						{
+							producerKind,
+							taskId: row.taskId,
+							logicalRunId: row.logicalRunId,
+							eventKind: row.eventKind,
+							resultRef: row.resultRef,
+						},
+						L.publicationBytes,
+					);
 			await tx.insert(mailbox).values({
 				id: generateId(),
 				narratorId: recipientId,
 				kind: "task_notice",
 				noticeKind: producerKind,
-				text: row.summary ?? "",
+				text: retired ? "" : (row.summary ?? ""),
+				...(retired ? { state: "cancelled" as const, lastError: RETIRED_AGENT_NOTICE_REASON } : {}),
 				metadataJson,
 				sourceKey: row.dedupeKey,
 				dedupeKey: row.dedupeKey,
@@ -1609,15 +1690,17 @@ export function createPostgresRuntimeQueue(
 				recipientMessageId: generateId(),
 				arrivalSeq: row.arrivalSeq,
 				seq: row.arrivalSeq,
-				byteSize: Buffer.byteLength(row.summary ?? ""),
-				projectedByteSize: Buffer.byteLength(row.summary ?? "") + Buffer.byteLength(metadataJson),
+				byteSize: retired ? 0 : Buffer.byteLength(row.summary ?? ""),
+				projectedByteSize: retired
+					? 0
+					: Buffer.byteLength(row.summary ?? "") + Buffer.byteLength(metadataJson ?? ""),
 				bufferedAt: row.createdAt,
 				updatedAt: now(),
 			});
 		}
 		// Dedupe authority moves to mailbox, including cancelled/deleted negative receipts.
 		await tx.delete(outbox).where(eq(outbox.id, row.id));
-		return { status: "transferred", deliveryId: row.deliveryId };
+		return { status: "transferred", ...(retired ? {} : { deliveryId: row.deliveryId }) };
 	}
 
 	async function persistLogicalRunSection(
@@ -1628,7 +1711,9 @@ export function createPostgresRuntimeQueue(
 		const rows = await tx
 			.select({ logicalRunId: narrators.logicalRunId })
 			.from(narrators)
-			.where(eq(narrators.id, narratorId));
+			.where(eq(narrators.id, narratorId))
+			// Serialize even a bare resume with updates to the existing run binding.
+			.for("update");
 		const row = rows[0];
 		if (!row) throw new Error("Runtime narrator does not exist");
 		if (options.resumeRunId) {
@@ -1645,6 +1730,28 @@ export function createPostgresRuntimeQueue(
 	const mailboxStore = {
 		enqueue,
 		getByDelivery,
+		async getUserSubmission(narratorId: string, dedupeKey: string) {
+			pointer(narratorId);
+			const rows = await db
+				.select({
+					id: mailbox.id,
+					bufferedAt: mailbox.bufferedAt,
+					state: mailbox.state,
+					currentMessageId: mailbox.currentMessageId,
+					dedupeExpiresAt: mailbox.dedupeExpiresAt,
+					metadataJson: mailbox.metadataJson,
+				})
+				.from(mailbox)
+				.where(
+					and(
+						eq(mailbox.narratorId, narratorId),
+						eq(mailbox.kind, "user_input"),
+						eq(mailbox.dedupeKey, dedupeKey),
+					),
+				)
+				.limit(1);
+			return rows[0];
+		},
 		/**
 		 * Agent-message admission (Send/TeamStatus/parent injection). Dedupe, the exact
 		 * execution receipt check and the insert commit in ONE retryable section;
@@ -1662,7 +1769,10 @@ export function createPostgresRuntimeQueue(
 			const label = "mailbox.admitAgentMessage";
 			try {
 				return await withPgRetry(
-					() => db.transaction((tx) => admitAgentMessageSection(tx, input, receipt)),
+					() =>
+						db.transaction((tx) => admitAgentMessageSection(tx, input, receipt), {
+							isolationLevel: "serializable",
+						}),
 					{ label },
 				);
 			} catch (error) {
@@ -1685,14 +1795,20 @@ export function createPostgresRuntimeQueue(
 			const label = "mailbox.admitUserBuffered";
 			try {
 				return await withPgRetry(
-					() => db.transaction((tx) => admitUserBufferedSection(tx, input, ordering)),
+					() =>
+						db.transaction((tx) => admitUserBufferedSection(tx, input, ordering), {
+							isolationLevel: "serializable",
+						}),
 					{ label },
 				);
 			} catch (error) {
 				const translated = translateWriteError(error, label);
 				if (translated instanceof WriteConflictError) {
 					const existing = await getByDedupe(input.narratorId, mailboxDedupeKey(input));
-					if (existing) return { status: "duplicate", delivery: existing };
+					if (existing) {
+						if (ordering.submission) assertUserSubmissionReplay(existing, ordering.submission);
+						return { status: "duplicate", delivery: existing };
+					}
 				}
 				throw translated;
 			}
@@ -1742,6 +1858,30 @@ export function createPostgresRuntimeQueue(
 					asc(mailbox.arrivalSeq),
 				)
 				.limit(limit);
+		},
+		/** Lightweight ordered prefix for wake selection only; never claims or reads bodies. */
+		readWakePrefix(narratorId: string) {
+			pointer(narratorId);
+			return db
+				.select({
+					kind: mailbox.kind,
+					recipientMessageId: mailbox.recipientMessageId,
+					questionAnswerJson: sql<
+						string | null
+					>`CASE WHEN ${mailbox.kind} = 'task_notice' THEN (${mailbox.metadataJson}::jsonb -> 'questionAnswer')::text ELSE NULL END`,
+					passive:
+						sql<boolean>`((${mailbox.kind} = 'agent_message' AND COALESCE(${mailbox.metadataJson}::jsonb -> 'isBroadcast', 'false'::jsonb) IN ('true'::jsonb, '1'::jsonb)) OR (${mailbox.kind} = 'task_notice' AND (${mailbox.metadataJson}::jsonb ->> 'eventKind') IN ('started', 'cancelled')))`.mapWith(
+							Boolean,
+						),
+				})
+				.from(mailbox)
+				.where(and(eq(mailbox.narratorId, narratorId), eq(mailbox.state, "queued")))
+				.orderBy(
+					desc(mailbox.priority),
+					sql`CASE WHEN ${mailbox.kind} = 'user_input' THEN ${mailbox.seq} ELSE ${mailbox.arrivalSeq} END`,
+					asc(mailbox.arrivalSeq),
+				)
+				.limit(L.agentPending + L.noticePending + 1);
 		},
 		/** Existence probe for the wake path; never reads payload columns. */
 		async hasQueuedKind(narratorId: string, kinds: readonly string[]): Promise<boolean> {
@@ -1852,9 +1992,9 @@ export function createPostgresRuntimeQueue(
 			return rows[0];
 		},
 		/**
-		 * Wake eligibility probe: a queued task notice whose event is neither
-		 * "started" nor "cancelled". PG jsonb extraction mirrors the SQLite
-		 * json_extract NULL semantics (missing/NULL metadata never matches).
+		 * Generic wake eligibility: terminal task notices only. Question answers use
+		 * their own provenance-checked route, even if they arrive after an empty head probe.
+		 * PG jsonb extraction mirrors SQLite NULL semantics (missing metadata never matches).
 		 */
 		async hasActionableTaskNotice(narratorId: string): Promise<boolean> {
 			pointer(narratorId);
@@ -1866,11 +2006,39 @@ export function createPostgresRuntimeQueue(
 						eq(mailbox.narratorId, narratorId),
 						eq(mailbox.state, "queued"),
 						eq(mailbox.kind, "task_notice"),
-						sql`(${mailbox.metadataJson}::jsonb ->> 'eventKind') NOT IN ('started', 'cancelled')`,
+						sql`(${mailbox.metadataJson}::jsonb ->> 'eventKind') NOT IN ('started', 'cancelled', 'question_answer')`,
 					),
 				)
 				.limit(1);
 			return rows.length > 0;
+		},
+		/**
+		 * Startup reconciliation page includes question receipts so their dedicated
+		 * wake route can revalidate provenance. Id-ordered on the claim-recovery index;
+		 * only recipient ids leave the database.
+		 */
+		async listQueuedTaskNoticeRecipients(input: {
+			afterId?: string;
+			limit: number;
+		}): Promise<{ recipientIds: string[]; nextAfterId?: string }> {
+			const rows = await db
+				.select({ id: mailbox.id, narratorId: mailbox.narratorId })
+				.from(mailbox)
+				.where(
+					and(
+						eq(mailbox.state, "queued"),
+						eq(mailbox.kind, "task_notice"),
+						input.afterId ? gt(mailbox.id, input.afterId) : undefined,
+						sql`(${mailbox.metadataJson}::jsonb ->> 'eventKind') NOT IN ('started', 'cancelled')`,
+					),
+				)
+				.orderBy(asc(mailbox.id))
+				.limit(input.limit + 1);
+			const page = rows.slice(0, input.limit);
+			return {
+				recipientIds: [...new Set(page.map((row) => row.narratorId))],
+				...(rows.length > input.limit ? { nextAfterId: page.at(-1)?.id } : {}),
+			};
 		},
 		/** Named, indexed four-column receipt read; never load payloads while polling. */
 		async readUserBufferedDeliveryReceipt(
@@ -1940,7 +2108,7 @@ export function createPostgresRuntimeQueue(
 					.limit(L.userPending)
 					.for("update");
 				const row = rows.find((row) => row.id === id);
-				if (!row) return false;
+				if (!row || JSON.parse(row.metadataJson ?? "{}").independentNewNarratorId) return false;
 				const updated = await tx
 					.update(mailbox)
 					.set({
@@ -2004,6 +2172,7 @@ export function createPostgresRuntimeQueue(
 							eq(mailbox.kind, "user_input"),
 							inArray(mailbox.state, ["queued", "failed"]),
 							eq(mailbox.contentRevision, expectedContentRevision),
+							sql`(${mailbox.metadataJson}::jsonb ->> 'independentNewNarratorId') IS NULL`,
 						),
 					)
 					.returning({ id: mailbox.id });
@@ -2095,6 +2264,7 @@ export function createPostgresRuntimeQueue(
 						eq(narratorMessageRefs.narratorId, narratorId),
 						inArray(narratorMessageRefs.messageId, ids),
 						eq(mailbox.state, "materialized"),
+						sql`COALESCE(${mailbox.sourceKey}, '') <> ('question-answer:' || COALESCE(${mailbox.recipientMessageId}, ''))`,
 						inArray(mailbox.receiptDisposition, ["active", "superseded"]),
 					),
 				)
@@ -2213,13 +2383,23 @@ export function createPostgresRuntimeQueue(
 					.select({
 						id: mailbox.id,
 						narratorId: mailbox.narratorId,
+						state: mailbox.state,
+						kind: mailbox.kind,
+						noticeKind: mailbox.noticeKind,
 						claimToken: mailbox.claimToken,
 						claimEpoch: mailbox.claimEpoch,
 					})
 					.from(mailbox)
 					.where(
 						and(
-							eq(mailbox.state, "claimed"),
+							or(
+								eq(mailbox.state, "claimed"),
+								and(
+									inArray(mailbox.state, ["queued", "failed"]),
+									eq(mailbox.kind, "task_notice"),
+									eq(mailbox.noticeKind, "agent"),
+								),
+							),
 							options.afterId ? gt(mailbox.id, options.afterId) : undefined,
 						),
 					)
@@ -2229,12 +2409,26 @@ export function createPostgresRuntimeQueue(
 				for (const row of page.slice(0, limit)) {
 					if (row.claimToken?.startsWith(prefix)) continue;
 					const hasProcessIdentity = /^process:[A-Za-z0-9_-]+:.+$/.test(row.claimToken ?? "");
-					if (!hasProcessIdentity && options.legacyOwnerTerminated?.(row) !== true) continue;
+					if (
+						row.state === "claimed" &&
+						!hasProcessIdentity &&
+						options.legacyOwnerTerminated?.(row) !== true
+					)
+						continue;
 					recovered += (
 						await tx
 							.update(mailbox)
 							.set({
-								state: "queued",
+								...(row.kind === "task_notice" && row.noticeKind === "agent"
+									? {
+											state: "cancelled" as const,
+											lastError: RETIRED_AGENT_NOTICE_REASON,
+											metadataJson: null,
+											text: "",
+											byteSize: 0,
+											projectedByteSize: 0,
+										}
+									: { state: "queued" as const }),
 								claimToken: null,
 								claimEpoch: null,
 								claimedAt: null,
@@ -2243,7 +2437,7 @@ export function createPostgresRuntimeQueue(
 							.where(
 								and(
 									eq(mailbox.id, row.id),
-									eq(mailbox.state, "claimed"),
+									eq(mailbox.state, row.state),
 									row.claimToken == null
 										? isNull(mailbox.claimToken)
 										: eq(mailbox.claimToken, row.claimToken),
@@ -2258,18 +2452,148 @@ export function createPostgresRuntimeQueue(
 				return { recovered, nextAfterId: page.length > limit ? page[limit - 1]?.id : undefined };
 			});
 		},
+		/** Named independent-command CAS; intentionally never reads or changes an execution owner. */
+		holdIndependentUserCommand(
+			narratorId: string,
+			id: string,
+			targetNarratorId: string,
+			expected: {
+				state: "queued" | "failed" | "claimed";
+				revision: number;
+				metadataJson: string | null;
+				claim?: MailboxClaim;
+			},
+			reason: string,
+		): Promise<boolean> {
+			pointer(narratorId);
+			pointer(id);
+			pointer(targetNarratorId);
+			const metadata = JSON.parse(expected.metadataJson ?? "{}");
+			if (
+				metadata.independentNewNarratorId &&
+				metadata.independentNewNarratorId !== targetNarratorId
+			)
+				return Promise.resolve(false);
+			const claim = expected.claim;
+			if (
+				expected.state === "claimed" &&
+				(!claim || claim.id !== id || claim.narratorId !== narratorId)
+			)
+				return Promise.resolve(false);
+			return runSection("mailbox.holdIndependentUserCommand", async (tx) => {
+				const updated = await tx
+					.update(mailbox)
+					.set({
+						state: "failed",
+						metadataJson: JSON.stringify({
+							...metadata,
+							independentNewNarratorId: targetNarratorId,
+						}),
+						contentRevision: expected.revision + 1,
+						claimToken: null,
+						claimEpoch: null,
+						claimedAt: null,
+						lastError: boundedError(reason),
+						updatedAt: now(),
+					})
+					.where(
+						and(
+							eq(mailbox.id, id),
+							eq(mailbox.narratorId, narratorId),
+							eq(mailbox.kind, "user_input"),
+							eq(mailbox.state, expected.state),
+							eq(mailbox.contentRevision, expected.revision),
+							expected.metadataJson === null
+								? isNull(mailbox.metadataJson)
+								: eq(mailbox.metadataJson, expected.metadataJson),
+							expected.state === "claimed" && claim
+								? eq(mailbox.claimToken, claim.token)
+								: undefined,
+							expected.state === "claimed" && claim
+								? eq(mailbox.claimEpoch, claim.epoch)
+								: undefined,
+						),
+					)
+					.returning({ id: mailbox.id });
+				return updated.length === 1;
+			});
+		},
+		/** Accepted-target receipt survives payload cleanup and an ambiguous commit response. */
+		completeIndependentUserCommand(
+			narratorId: string,
+			id: string,
+			targetNarratorId: string,
+			expected: { revision: number; metadataJson: string | null },
+			reason: string,
+		): Promise<boolean> {
+			pointer(narratorId);
+			pointer(id);
+			pointer(targetNarratorId);
+			const metadata = JSON.parse(expected.metadataJson ?? "{}");
+			if (
+				metadata.independentNewNarratorId !== targetNarratorId ||
+				metadata.independentNewCompleted
+			)
+				return Promise.resolve(false);
+			return runSection("mailbox.completeIndependentUserCommand", async (tx) => {
+				const updated = await tx
+					.update(mailbox)
+					.set({
+						...releasedPayload,
+						metadataJson: JSON.stringify({
+							independentNewNarratorId: targetNarratorId,
+							independentNewCompleted: true,
+							stagingId: metadata.stagingId ?? id,
+							submissionFingerprint: metadata.submissionFingerprint,
+							submissionAttachments: metadata.submissionAttachments,
+						}),
+						state: "cancelled",
+						contentRevision: expected.revision + 1,
+						claimToken: null,
+						claimEpoch: null,
+						claimedAt: null,
+						lastError: boundedError(reason),
+						updatedAt: now(),
+					})
+					.where(
+						and(
+							eq(mailbox.id, id),
+							eq(mailbox.narratorId, narratorId),
+							eq(mailbox.kind, "user_input"),
+							eq(mailbox.state, "failed"),
+							eq(mailbox.contentRevision, expected.revision),
+							expected.metadataJson === null
+								? isNull(mailbox.metadataJson)
+								: eq(mailbox.metadataJson, expected.metadataJson),
+						),
+					)
+					.returning({ id: mailbox.id });
+				return updated.length === 1;
+			});
+		},
 		retryFailed(deliveryId: string): Promise<boolean> {
 			return runSection("mailbox.retryFailed", async (tx) => {
 				const updated = await tx
 					.update(mailbox)
 					.set({ state: "queued", claimAttempts: 0, lastError: null, updatedAt: now() })
-					.where(and(eq(mailbox.deliveryId, deliveryId), eq(mailbox.state, "failed")))
+					.where(
+						and(
+							eq(mailbox.deliveryId, deliveryId),
+							eq(mailbox.state, "failed"),
+							sql`(${mailbox.metadataJson}::jsonb ->> 'independentNewNarratorId') IS NULL`,
+						),
+					)
 					.returning({ id: mailbox.id });
 				return updated.length === 1;
 			});
 		},
 		/** Never unlinks files: uploaded/history files may be shared. Claimed payload cannot be cancelled here. */
-		cancel(deliveryId: string, reason: string): Promise<boolean> {
+		cancel(
+			deliveryId: string,
+			reason: string,
+			expected?: { state: PgMailboxRow["state"]; revision: number },
+			options: MailboxCancelOptions = {},
+		): Promise<boolean> {
 			return runSection("mailbox.cancel", async (tx) => {
 				const updated = await tx
 					.update(mailbox)
@@ -2280,9 +2604,33 @@ export function createPostgresRuntimeQueue(
 						updatedAt: now(),
 					})
 					.where(
-						and(eq(mailbox.deliveryId, deliveryId), inArray(mailbox.state, ["queued", "failed"])),
+						and(
+							eq(mailbox.deliveryId, deliveryId),
+							inArray(mailbox.state, ["queued", "failed"]),
+							expected ? eq(mailbox.state, expected.state) : undefined,
+							expected ? eq(mailbox.contentRevision, expected.revision) : undefined,
+							options.discardPendingAgentMessage
+								? and(
+										eq(mailbox.kind, "agent_message"),
+										eq(mailbox.state, "queued"),
+										isNull(mailbox.recipientRefId),
+										isNull(mailbox.currentMessageId),
+										isNull(mailbox.adoptedRevision),
+										isNull(mailbox.currentAdoptedRevision),
+									)
+								: undefined,
+						),
 					)
-					.returning({ id: mailbox.id });
+					.returning({ id: mailbox.id, recipientMessageId: mailbox.recipientMessageId });
+				const messageId = updated[0]?.recipientMessageId;
+				// Same explicit-discard transaction as SQLite; history/GC preserves task facts.
+				if (options.discardPendingAgentMessage && messageId) {
+					await tx.delete(agentMessageTasks).where(eq(agentMessageTasks.sourceInboxId, messageId));
+					await tx
+						.update(agentMessageTasks)
+						.set({ receiptInboxId: null })
+						.where(eq(agentMessageTasks.receiptInboxId, messageId));
+				}
 				return updated.length === 1;
 			});
 		},
@@ -2347,6 +2695,7 @@ export function createPostgresRuntimeQueue(
 							eq(mailbox.kind, "user_input"),
 							eq(mailbox.state, "queued"),
 							isNull(mailbox.payloadRefJson),
+							sql`(${mailbox.metadataJson}::jsonb ->> 'independentNewNarratorId') IS NULL`,
 						),
 					)
 					.returning({ id: mailbox.id });

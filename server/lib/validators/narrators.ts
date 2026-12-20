@@ -27,6 +27,14 @@ export const modelTraceOptionsSchema = z.strictObject({
 	calibrate: z.boolean().optional(),
 });
 
+export const modelTraceCalibrationSchema = z.strictObject({
+	resultId: z
+		.string()
+		.min(1)
+		.max(128)
+		.regex(/^[A-Za-z0-9_-]+$/),
+});
+
 const composerDocumentSchema = z
 	.unknown()
 	.transform((value, ctx) => {
@@ -196,9 +204,12 @@ export const codexFingerprintSchema = z.object({
 export const bufferQueueModeSchema = z.enum(["turn", "tool", "interrupt"]);
 export const updateBufferedMessageModeSchema = z.object({ mode: bufferQueueModeSchema }).strict();
 
+export const clientSubmissionIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u);
+
 export const sendMessageSchema = z
 	.object({
 		message: z.string().default(""),
+		clientSubmissionId: clientSubmissionIdSchema.optional(),
 		priority: z.boolean().optional(),
 		interrupt: z.boolean().optional(),
 		queueMode: bufferQueueModeSchema.optional(),
@@ -551,9 +562,15 @@ export const updateSegmentCompactSummarySchema = z.object({
 	summary: z.string().min(1).max(100_000),
 });
 
-export const retryFailedCompactSchema = z.object({
-	model: z.string().trim().min(1).max(200).optional(),
-});
+export const retryFailedCompactSchema = z
+	.object({
+		model: z.string().trim().min(1).max(200).optional(),
+		useSessionModel: z.boolean().optional(),
+		expectedAttempt: z.number().int().positive().optional(),
+	})
+	.refine(({ model, useSessionModel }) => !(model && useSessionModel), {
+		message: "Choose either an explicit compact model or the session model",
+	});
 
 // === Narrator title ===
 
@@ -608,16 +625,6 @@ export const askInPassingSchema = z.object({
 				.optional(),
 		})
 		.optional(),
-});
-
-/** Resume error subagents listed on the post-error recovery card. */
-export const subagentRecoverySchema = z.object({
-	messageId: z.string().min(1),
-	subagentIds: z.array(z.string().min(1)).min(1).max(50),
-	// Old clients may still submit "await"; it now only registers Watch.
-	mode: z
-		.enum(["notify", "watch", "await"])
-		.transform((mode) => (mode === "await" ? ("watch" as const) : mode)),
 });
 
 export const askInPassingStartSchema = z.object({

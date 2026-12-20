@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { clearTimeout as clearNativeTimeout, setTimeout as setNativeTimeout } from "node:timers";
+import { closestCenter, DndContext, useDndContext } from "@dnd-kit/core";
+import { SortableContext } from "@dnd-kit/sortable";
 import { Box, MantineProvider } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import {
@@ -17,6 +19,7 @@ import { parseHTML } from "linkedom";
 import { act, type ComponentProps, type ReactNode, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { I18nextProvider, initReactI18next } from "react-i18next";
+import { runtimeSettingsQueryOptions } from "../../../hooks/useRuntimeSettings";
 import { api, type BufferMessageSummary } from "../../../lib/api";
 import { ApiError } from "../../../lib/api/client";
 import type { RevertActionPreview } from "../../../lib/api/narrators";
@@ -34,6 +37,7 @@ import {
 	QueuedMessagesPanel,
 	type QueuedMessagesPanelProps,
 } from "../interaction/QueuedMessagesPanel";
+import { moveQueuedTurn } from "../interaction/queue-message-mode";
 import type { QueuedEditPayload } from "../interaction/queued-attachment-edit";
 import {
 	type UseQueuedMessageActionsOptions,
@@ -1281,7 +1285,13 @@ describe("native media queued rows and manifest editing", () => {
 });
 
 describe("editable native media chip previews", () => {
-	beforeEach(() => qc.setQueryData(["settings"], {}));
+	/**
+	 * The session's own identity read is not media: any composer mount makes it (the
+	 * editor reads the account's long-paste threshold), so it must not decide whether
+	 * "no bytes were fetched before the chip was opened" holds.
+	 */
+	const isGlobalIdentityRequest = (url: unknown) =>
+		new URL(String(url), "http://localhost").pathname === "/api/auth/me";
 	async function activateMediaChip(element: Element) {
 		const event = new Event("click", { bubbles: true });
 		Object.defineProperty(event, "detail", { value: 0 });
@@ -1299,6 +1309,19 @@ describe("editable native media chip previews", () => {
 			configurable: true,
 			value: { getItem: (key: string) => (key === "narrafork_token" ? "preview-session" : null) },
 		});
+		// Prompt optimization reads the independent identity-scoped runtime projection.
+		// Seed that dependency without weakening the media lane's zero-before-open
+		// and exactly-one-authorized-blob-fetch assertions below.
+		qc.setQueryData(runtimeSettingsQueryOptions().queryKey, {
+			revision: 1,
+			agent: { defaultModel: "", summaryModel: "" },
+			outline: { enabled: false },
+			requestEvidence: { autoPin: "off" },
+			summaryModelAvailable: false,
+		});
+		// The editor also reads the account's long-paste threshold, so a mount makes the
+		// session's identity projection too; `isGlobalIdentityRequest` keeps it out of the
+		// media lane's assertions.
 	});
 	for (const kind of ["audio", "video"] as const) {
 		test(`local ${kind} chip opens native controls without decoding text and revokes its URL on close`, async () => {
@@ -1334,7 +1357,7 @@ describe("editable native media chip previews", () => {
 			expect(document.querySelector("pre")).toBeNull();
 			expect(read).not.toHaveBeenCalled();
 			expect(createUrl).toHaveBeenCalledWith(file);
-			expect(fetchMedia.mock.calls.map(([url]) => String(url))).toEqual([]);
+			expect(fetchMedia.mock.calls.filter(([url]) => !isGlobalIdentityRequest(url))).toEqual([]);
 			const close = document.querySelector('[role="dialog"] button');
 			if (!close) throw new Error("Preview close control missing");
 			await click(close);
@@ -1379,15 +1402,16 @@ describe("editable native media chip previews", () => {
 					composerDocument: layout,
 				}),
 			);
-			expect(fetchMedia.mock.calls.map(([url]) => String(url))).toEqual([]);
+			expect(fetchMedia.mock.calls.filter(([url]) => !isGlobalIdentityRequest(url))).toEqual([]);
 			const open = document.querySelector('[data-composer-asset-id="kept-media"] button');
 			if (!open) throw new Error("Retained media chip missing");
 			await activateMediaChip(open);
-			expect(fetchMedia).not.toHaveBeenCalled();
+			expect(fetchMedia.mock.calls.filter(([url]) => !isGlobalIdentityRequest(url))).toEqual([]);
 			expect(document.querySelector(kind)).toBeNull();
 			await click(button(en.mediaPreviewLoad));
-			expect(fetchMedia).toHaveBeenCalledTimes(1);
-			const [url, options] = fetchMedia.mock.calls[0];
+			const mediaCalls = fetchMedia.mock.calls.filter(([url]) => !isGlobalIdentityRequest(url));
+			expect(mediaCalls).toHaveLength(1);
+			const [url, options] = mediaCalls[0];
 			expect(String(url)).toContain(
 				`/uploads/original-owner/media/retained-${kind}?referencingNarratorId=fork-context`,
 			);
@@ -1438,6 +1462,61 @@ describe("editable native media chip previews", () => {
 			"/api/uploads/original-owner/retained-image?referencingNarratorId=fork-context",
 		);
 		expect(new Headers(options?.headers).get("Authorization")).toBe("Bearer preview-session");
+	});
+});
+
+describe("editable text attachment preview", () => {
+	beforeEach(() => {
+		previousGlobals.set(
+			"localStorage",
+			Object.getOwnPropertyDescriptor(globalThis, "localStorage"),
+		);
+		Object.defineProperty(globalThis, "localStorage", {
+			configurable: true,
+			value: { getItem: (key: string) => (key === "narrafork_token" ? "preview-session" : null) },
+		});
+		// Prompt optimization reads the independent identity-scoped runtime projection.
+		qc.setQueryData(runtimeSettingsQueryOptions().queryKey, {
+			revision: 1,
+			agent: { defaultModel: "", summaryModel: "" },
+			outline: { enabled: false },
+			requestEvidence: { autoPin: "off" },
+			summaryModelAvailable: false,
+		});
+	});
+
+	test("a locally added text attachment opens its content instead of doing nothing", async () => {
+		// A pasted long text exists only in this editor (nothing was saved yet), so a chip
+		// that cannot be opened would leave no way to check it before saving.
+		const content = "pasted log line\n".repeat(400);
+		const file = new File([content], "pasted-text-20261210-030405.txt", { type: "text/plain" });
+		await render(
+			editor({
+				blocks: [],
+				composerDocument: { version: 1, assets: [], paragraphs: [{ children: [] }] },
+			}),
+		);
+		const input = document.querySelector<HTMLInputElement>('input[type="file"]');
+		if (!input) throw new Error("Attachment input missing");
+		Object.defineProperty(input, "files", { configurable: true, value: [file] });
+		await act(async () => {
+			input.dispatchEvent(new Event("change", { bubbles: true }));
+			await flush();
+		});
+		const chip = document.querySelector("[data-composer-asset-id] button");
+		if (!chip) throw new Error("Text attachment chip missing");
+		// Keyboard activation (detail 0) opens directly; a pointer's first click selects.
+		const open = new Event("click", { bubbles: true });
+		Object.defineProperty(open, "detail", { value: 0 });
+		await act(async () => {
+			chip.dispatchEvent(open);
+			await flush();
+		});
+		await act(async () => {
+			await flush();
+		});
+		expect(document.querySelector("pre")?.textContent).toContain("pasted log line");
+		expect(document.body.textContent).toContain("pasted-text-20261210-030405.txt");
 	});
 });
 
@@ -1732,6 +1811,215 @@ describe("inline queued message mode actions", () => {
 		expect(change.mock.calls).toEqual([["queue-message", "tool"]]);
 	});
 });
+describe("retry-only queued control commands", () => {
+	test.each([
+		"turn",
+		"tool",
+		"interrupt",
+	] as const)("%s reserved row is excluded from real dnd registrations' enabled collision targets", async (queueMode) => {
+		let dnd!: ReturnType<typeof useDndContext>;
+		function DndProbe() {
+			dnd = useDndContext();
+			return null;
+		}
+		const messages: BufferMessageSummary[] = [
+			{ id: "A", text: "A", bufferedAt: "now", imageCount: 0, queueMode: "turn" },
+			{
+				id: "R",
+				text: "/new task",
+				bufferedAt: "now",
+				imageCount: 0,
+				queueMode,
+				state: "failed",
+				retryOnly: true,
+			},
+			{ id: "B", text: "B", bufferedAt: "now", imageCount: 0, queueMode: "turn" },
+		];
+		await render(
+			<DndContext collisionDetection={closestCenter}>
+				<SortableContext items={["A", "B"]}>
+					{messages.map((msg) => (
+						<div key={msg.id}>{queueRow({ msg })}</div>
+					))}
+					<DndProbe />
+				</SortableContext>
+			</DndContext>,
+		);
+		// These are the real useSortable/useDroppable registrations, not hook mocks.
+		expect(dnd.droppableContainers.get("R")?.disabled).toBe(true);
+		const enabled = dnd.droppableContainers.getEnabled();
+		expect(enabled.map(({ id }) => id)).toEqual(["A", "B"]);
+		for (const id of ["A", "B"]) {
+			const handle = document.querySelector(
+				`[data-queue-message-row="${id}"] [data-queue-drag-handle]`,
+			);
+			expect(handle?.getAttribute("aria-disabled")).toBe("false");
+		}
+		// linkedom has no layout: inject rectangles into the real collision algorithm.
+		// A overlaps R's lower half, where the old boolean-disabled R wins closestCenter.
+		const rect = (top: number) => ({
+			left: 0,
+			right: 100,
+			top,
+			bottom: top + 40,
+			width: 100,
+			height: 40,
+		});
+		const droppableRects = new Map([
+			["A", rect(0)],
+			["R", rect(80)],
+			["B", rect(160)],
+		]);
+		const collisionArgs = {
+			active: {
+				id: "A",
+				data: { current: {} },
+				rect: { current: { initial: rect(0), translated: rect(90) } },
+			},
+			collisionRect: rect(90),
+			droppableRects,
+			pointerCoordinates: null,
+		};
+		expect(
+			closestCenter({
+				...collisionArgs,
+				droppableContainers: dnd.droppableContainers.toArray(),
+			})[0]?.id,
+		).toBe("R");
+		const collisions = closestCenter({ ...collisionArgs, droppableContainers: enabled });
+		expect(collisions.map(({ id }) => id)).toEqual(["B", "A"]);
+		expect(moveQueuedTurn(messages, "A", String(collisions[0]?.id)).map(({ id }) => id)).toEqual([
+			"B",
+			"R",
+			"A",
+		]);
+	});
+
+	test("edit-lock still disables dragging without disabling ordinary drop targets", async () => {
+		let dnd!: ReturnType<typeof useDndContext>;
+		function DndProbe() {
+			dnd = useDndContext();
+			return null;
+		}
+		await render(
+			<DndContext>
+				<SortableContext items={["locked"]}>
+					{queueRow({
+						msg: { id: "locked", text: "locked", bufferedAt: "now", imageCount: 0 },
+						queueMutationsDisabled: true,
+					})}
+					<DndProbe />
+				</SortableContext>
+			</DndContext>,
+		);
+		expect(dnd.droppableContainers.get("locked")?.disabled).toBe(false);
+		expect(document.querySelector("[data-queue-drag-handle]")?.getAttribute("aria-disabled")).toBe(
+			"true",
+		);
+	});
+
+	test.each([
+		"turn",
+		"tool",
+		"interrupt",
+	] as const)("%s reserved rows expose explicit Retry and Remove without edit, mode or sort controls", async (queueMode) => {
+		const message: BufferMessageSummary = {
+			id: "reserved-new",
+			text: "/new target task",
+			bufferedAt: "now",
+			imageCount: 0,
+			state: "failed",
+			error: "Target initialization failed",
+			retryOnly: true,
+			queueMode,
+		};
+		const retry = mock(async () => ({ ok: true as const, resumed: false }));
+		const remove = mock(() => {});
+		const edit = mock(() => {});
+		const change = mock(async () => true);
+		const move = mock(() => {});
+		await render(
+			queuePanel({
+				queuedMessages: [message],
+				handleRetryQueued: retry,
+				handleRemoveQueued: remove,
+				handleStartEditQueued: edit,
+				handleChangeMode: change,
+				handleMoveQueued: move,
+			}),
+		);
+		expect(button(en.queuedRetry).disabled).toBe(false);
+		expect(button(en.cancelBuffer).disabled).toBe(false);
+		expect(document.querySelector("[data-queue-drag-handle]")).toBeNull();
+		for (const label of [
+			en.queuedActions,
+			en.queuedSwitchToGuidance,
+			en.queuedSwitchToNextStep,
+			en.queuedSendUrgently,
+			en.queuedUrgentRetry,
+		])
+			expect(document.querySelector(`button[aria-label="${label}"]`)).toBeNull();
+		await act(async () =>
+			button(en.queuedExpandText).dispatchEvent(new Event("dblclick", { bubbles: true })),
+		);
+		await click(button(en.queuedRetry));
+		expect(retry).toHaveBeenCalledWith(message.id);
+		await click(button(en.cancelBuffer));
+		expect(remove).toHaveBeenCalledWith(message.id);
+		expect(edit).not.toHaveBeenCalled();
+		expect(change).not.toHaveBeenCalled();
+		expect(move).not.toHaveBeenCalled();
+	});
+
+	test("a stale editing prop cannot render an editor for a retry-only row", async () => {
+		await render(
+			queueRow({
+				msg: {
+					id: "reserved",
+					text: "/new next",
+					bufferedAt: "now",
+					imageCount: 0,
+					retryOnly: true,
+					state: "failed",
+				},
+				isEditing: true,
+			}),
+		);
+		expect(document.querySelector(".ProseMirror")).toBeNull();
+		expect(button(en.queuedRetry).disabled).toBe(false);
+		expect(button("Cancel").disabled).toBe(false);
+	});
+
+	test.each([
+		"turn",
+		"tool",
+	] as const)("ordinary failed %s rows keep edit and mode controls", async (queueMode) => {
+		const message: BufferMessageSummary = {
+			id: "ordinary-failed",
+			text: "Editable failure",
+			bufferedAt: "now",
+			imageCount: 0,
+			state: "failed",
+			queueMode,
+		};
+		const edit = mock(() => {});
+		const change = mock(async () => true);
+		await render(queueRow({ msg: message, onStartEdit: edit, onChangeMode: change }));
+		expect(button(en.queuedRetry).disabled).toBe(false);
+		expect(button(en.queuedSendUrgently).disabled).toBe(true);
+		const toggle = button(
+			queueMode === "turn" ? en.queuedSwitchToGuidance : en.queuedSwitchToNextStep,
+		);
+		expect(toggle.disabled).toBe(false);
+		await click(toggle);
+		expect(change).toHaveBeenCalledWith(message.id, queueMode === "turn" ? "tool" : "turn");
+		await act(async () =>
+			button(en.queuedExpandText).dispatchEvent(new Event("dblclick", { bubbles: true })),
+		);
+		expect(edit).toHaveBeenCalledWith(message);
+	});
+});
+
 describe("failed queued message retry UI", () => {
 	test("failed rows show full reason, input, attachments and explicit retry; queued/legacy rows do not", async () => {
 		await render(queueRow());

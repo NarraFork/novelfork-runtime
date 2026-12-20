@@ -112,7 +112,10 @@ import {
 	useToggleGlobalSkill,
 	useUpdateGlobalSkill,
 } from "../../hooks/useSkills";
-import { useUpdateUserPreferences, useUserPreferences } from "../../hooks/useUserPreferences";
+import {
+	useUpdateUserPreferencesDetail as useUpdateUserPreferences,
+	useUserPreferencesDetail as useUserPreferences,
+} from "../../hooks/useUserPreferences";
 import { api } from "../../lib/api";
 import { useSettingsHostExtension } from "../../lib/settings-host-extension";
 import { filterUnsupportedMcpImportTransports } from "../../lib/mcp-import";

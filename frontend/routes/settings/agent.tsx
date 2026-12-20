@@ -6,7 +6,10 @@ import { AgentSection } from "../../components/settings/AgentSection";
 import { TraitLayerEditor } from "../../components/settings/TraitLayerEditor";
 import { useCurrentUser } from "../../hooks/useAuth";
 import { useInstanceSettingsContext } from "../../hooks/useInstanceSettings";
-import { useUpdateUserPreferences, useUserPreferences } from "../../hooks/useUserPreferences";
+import {
+	useUpdateUserPreferencesDetail as useUpdateUserPreferences,
+	useUserPreferencesDetail as useUserPreferences,
+} from "../../hooks/useUserPreferences";
 
 export const Route = createFileRoute("/settings/agent")({
 	component: SettingsAgentPage,
@@ -75,6 +78,8 @@ function SettingsAgentPage() {
 				setQuestionReflectionTimeoutMs={is.setQuestionReflectionTimeoutMs}
 				dangerReflectionLevel={is.dangerReflectionLevel}
 				setDangerReflectionLevel={is.setDangerReflectionLevel}
+				dangerReflectionRules={is.dangerReflectionRules}
+				setDangerReflectionRules={is.setDangerReflectionRules}
 				dangerReflectionEnabled={is.dangerReflectionEnabled}
 				setDangerReflectionEnabled={is.setDangerReflectionEnabled}
 				dangerSkipReadOnlyConfirmations={is.dangerSkipReadOnlyConfirmations}
@@ -83,6 +88,8 @@ function SettingsAgentPage() {
 				setAutoContinuationMode={is.setAutoContinuationMode}
 				maxTransientRetries={is.maxTransientRetries}
 				setMaxTransientRetries={is.setMaxTransientRetries}
+				compactMaxRetries={is.compactMaxRetries}
+				setCompactMaxRetries={is.setCompactMaxRetries}
 				maxToolCallsPerResponse={is.maxToolCallsPerResponse}
 				setMaxToolCallsPerResponse={is.setMaxToolCallsPerResponse}
 				silentToolCallThreshold={is.silentToolCallThreshold}

@@ -80,10 +80,7 @@ import { ValidationError } from "../../lib/errors";
 import { generateId } from "../../lib/id";
 import { logger } from "../../lib/logger";
 import { parseSubstatus, parseTraits } from "../../lib/narrator-utils";
-import {
-	readRuntimeRegistrationColumn,
-	registerRun,
-} from "../../lib/validators/runtime-registration";
+import { readRuntimeRegistrationColumn } from "../../lib/validators/runtime-registration";
 import type { RefMessageInput } from "../narrator-refs/port";
 import {
 	lockPgNarratorRefs,
@@ -97,6 +94,7 @@ import { MAILBOX_LIMITS as L } from "./limits";
 import {
 	assertAgentStartFailureIdentity,
 	type PublicationTerminalCommit,
+	registerRunForStorage,
 	type StartedRun,
 	type StartRunInput,
 } from "./publication";
@@ -454,8 +452,76 @@ export interface PgStaleTaskRow {
 export interface PgRecoverStaleTaskInput {
 	readonly taskId: string;
 	readonly text: string;
-	readonly eventKind: "failed" | "cancelled";
+	readonly eventKind: "failed" | "cancelled" | "completed";
 	readonly now: string;
+	/**
+	 * The row as the restart scan saw it. When present, the terminal CAS also
+	 * requires every identity column to be unchanged, so a row that was re-run,
+	 * re-owned or re-bound after the scan is left alone instead of receiving a
+	 * synthetic restart terminal (the SQLite path's `assertRestartTask`).
+	 */
+	readonly expected?: PgStaleTaskRow;
+	/** A changed or newly created session is not the projection that was scanned. */
+	readonly expectedAgent?: {
+		readonly id: string;
+		readonly status: string;
+		readonly logicalRunId: string | null;
+		readonly substatus: string | null;
+		readonly backgroundStatus: string | null;
+		readonly backgroundCompletedAt: string | null;
+		readonly lastMessageAt: string | null;
+	} | null;
+}
+
+/**
+ * A run can publish a terminal only while its reserved slot still exists. A resumed run that
+ * ended without delivering releases that reservation, so nothing can commit its terminal
+ * afterwards: the caller must settle the row alone instead of throwing inside the transaction,
+ * which would roll the settlement back and pin the row at `running`.
+ */
+async function hasReservedSlotFor(
+	tx: PgRuntimeTx,
+	run: PublicationRun,
+	eventKind: string,
+): Promise<boolean> {
+	const [slot] = await tx
+		.select({ id: outbox.id })
+		.from(outbox)
+		.where(
+			and(
+				eq(outbox.producerKind, run.producerKind),
+				eq(outbox.taskId, run.taskId),
+				eq(outbox.logicalRunId, run.logicalRunId),
+				eq(outbox.recipientId, run.recipientId),
+				// A generic terminal slot, or one minted for exactly this outcome (an unbound legacy
+				// Bash failure is registered as `failed`).
+				inArray(outbox.eventKind, ["terminal", eventKind]),
+				eq(outbox.state, "reserved"),
+			),
+		)
+		.limit(1);
+	return !!slot;
+}
+
+/** Identity columns the restart CAS compares against the scanned row. */
+function staleTaskIdentityMatches(expected: PgStaleTaskRow) {
+	const same = <T>(column: Parameters<typeof eq>[0], value: T | null | undefined) =>
+		value === null || value === undefined ? isNull(column) : eq(column, value);
+	return and(
+		eq(backgroundTasks.type, expected.type as BackgroundTaskRecord["type"]),
+		eq(backgroundTasks.parentNarratorId, expected.parentNarratorId),
+		same(backgroundTasks.subagentNarratorId, expected.subagentNarratorId),
+		same(backgroundTasks.logicalRunId, expected.logicalRunId),
+		same(backgroundTasks.toolCallId, expected.toolCallId),
+		same(backgroundTasks.executionAttempt, expected.executionAttempt),
+		expected.backgroundKind === undefined
+			? undefined
+			: eq(
+					backgroundTasks.backgroundKind,
+					expected.backgroundKind as BackgroundTaskRecord["backgroundKind"],
+				),
+		expected.command === undefined ? undefined : same(backgroundTasks.command, expected.command),
+	);
 }
 
 export interface PgPauseStaleTransferInput {
@@ -1063,7 +1129,7 @@ export function createPostgresRuntimePublication(
 					.from(narrators)
 					.where(eq(narrators.id, input.narratorId))
 					.limit(1);
-				const registration = registerRun(
+				const registration = registerRunForStorage(
 					source?.runtimeRegistrationJson,
 					logicalRunId,
 					input.binding,
@@ -1122,13 +1188,14 @@ export function createPostgresRuntimePublication(
 							);
 					}
 				}
-				// Same rule as SQLite: only a live projection follows the run here.
-				await tx
-					.update(backgroundTasks)
-					.set({ logicalRunId })
-					.where(
-						and(eq(backgroundTasks.id, input.narratorId), eq(backgroundTasks.status, "running")),
-					);
+				// Never bind an independent run to a historical task projection.
+				if (publication)
+					await tx
+						.update(backgroundTasks)
+						.set({ logicalRunId })
+						.where(
+							and(eq(backgroundTasks.id, input.narratorId), eq(backgroundTasks.status, "running")),
+						);
 				return {
 					binding: registration.run,
 					...(publication ? { publication } : {}),
@@ -1546,7 +1613,8 @@ export function createPostgresRuntimePublication(
 		 */
 		async migrateLegacyTaskNotice(
 			input: PgLegacyTaskNoticeInput,
-		): Promise<"migrated" | "diagnostic"> {
+		): Promise<"migrated" | "diagnostic" | "retired"> {
+			if (input.source.producerKind === "agent") return "retired";
 			const token = input.admission?.token;
 			let release = () => {};
 			let tail: Promise<void> | undefined;
@@ -1761,7 +1829,7 @@ export function createPostgresRuntimePublication(
 						...run,
 						eventKind,
 						resultRef: section.resultRef,
-						summary: `[System] Background agent (ID: ${input.narratorId}) ${input.backgroundStatus}. Use Watch({ type: "agent", id: "${input.narratorId}" }) to read its stored result.`,
+						summary: `[System] Background agent (ID: ${input.narratorId}) ${input.backgroundStatus}.`,
 					});
 				}
 			});
@@ -1925,14 +1993,21 @@ export function createPostgresRuntimePublication(
 				const [task] = await tx
 					.update(backgroundTasks)
 					.set({
-						status: input.eventKind === "failed" ? "failed" : "cancelled",
-						output: input.text,
-						outputBytes: Buffer.byteLength(input.text),
+						status: input.eventKind,
+						// A legacy Agent projection records status only; the body stays in its session.
+						output: sql`CASE WHEN ${backgroundTasks.type} = 'agent' THEN NULL ELSE ${input.text}::text END`,
+						outputBytes: sql`CASE WHEN ${backgroundTasks.type} = 'agent' THEN 0 ELSE ${Buffer.byteLength(input.text)}::integer END`,
 						outputTruncated: false,
 						completedAt: input.now,
 						updatedAt: input.now,
 					})
-					.where(and(eq(backgroundTasks.id, input.taskId), eq(backgroundTasks.status, "running")))
+					.where(
+						and(
+							eq(backgroundTasks.id, input.taskId),
+							eq(backgroundTasks.status, "running"),
+							input.expected ? staleTaskIdentityMatches(input.expected) : undefined,
+						),
+					)
 					.returning({
 						id: backgroundTasks.id,
 						type: backgroundTasks.type,
@@ -1945,16 +2020,57 @@ export function createPostgresRuntimePublication(
 					});
 				if (!task) return undefined;
 				if (task.type === "agent") {
+					const narratorStatus = input.eventKind;
+					if (input.expectedAgent !== undefined) {
+						const [current] = await tx
+							.select({
+								id: narrators.id,
+								status: narrators.status,
+								logicalRunId: narrators.logicalRunId,
+								substatus: narrators.substatus,
+								backgroundStatus: narrators.backgroundStatus,
+								backgroundCompletedAt: narrators.backgroundCompletedAt,
+								lastMessageAt: narrators.lastMessageAt,
+							})
+							.from(narrators)
+							.where(eq(narrators.id, task.subagentNarratorId ?? task.id))
+							.for("update");
+						assertRecoveryFields(input.expectedAgent, current);
+						if (current?.logicalRunId)
+							assertRecoveryFields({ logicalRunId: task.logicalRunId }, current);
+					}
 					await tx
 						.update(narrators)
 						.set({
-							isBackground: false,
-							backgroundStatus: "cancelled",
-							backgroundResult: input.text,
+							// Preserve the historical classification of finished background runs.
+							...(narratorStatus === "cancelled" ? { isBackground: false } : {}),
+							backgroundStatus: narratorStatus,
+							backgroundResult: null,
 							backgroundCompletedAt: input.now,
 							updatedAt: input.now,
 						})
-						.where(eq(narrators.id, task.subagentNarratorId ?? task.id));
+						.where(
+							and(
+								eq(narrators.id, task.subagentNarratorId ?? task.id),
+								or(
+									isNull(narrators.logicalRunId),
+									task.logicalRunId ? eq(narrators.logicalRunId, task.logicalRunId) : undefined,
+								),
+							),
+						);
+					if (task.logicalRunId)
+						await tx
+							.delete(outbox)
+							.where(
+								and(
+									eq(outbox.producerKind, "agent"),
+									eq(outbox.taskId, task.id),
+									eq(outbox.logicalRunId, task.logicalRunId),
+									eq(outbox.recipientId, task.parentNarratorId),
+									eq(outbox.state, "reserved"),
+								),
+							);
+					return task;
 				}
 				if (task.type === "transfer") return task;
 				if (
@@ -1997,6 +2113,7 @@ export function createPostgresRuntimePublication(
 								{ kind: "persisted_task" },
 								{},
 							);
+				if (!(await hasReservedSlotFor(tx, run, input.eventKind))) return task;
 				const section = await persistResultSection(tx, run, input.text);
 				if (section.needsSeqFloorMark) {
 					raisedFloorNarratorIds.add(run.producerKind === "agent" ? run.taskId : run.recipientId);
@@ -2070,9 +2187,7 @@ export function createPostgresRuntimePublication(
 				readRuntimeRegistrationColumn(
 					claim.registrationText === null ? null : JSON.parse(claim.registrationText),
 				)?.run ||
-				parseSubstatus(claim.substatus).some(
-					(tag) => tag === "taken_over" || tag.startsWith("terminal_run:"),
-				)
+				parseSubstatus(claim.substatus).some((tag) => tag.startsWith("terminal_run:"))
 			)
 				return false;
 			return runComposite("publication.settleArchivedOrphanBackgroundClaim", async (tx) => {
@@ -2354,6 +2469,24 @@ export function createPostgresRuntimePublication(
 						output: backgroundTasks.output,
 					});
 				if (!updated) return null;
+				// Nothing can commit this run's terminal any more (its reservation was released by
+				// the run that ended without delivering). Settle the row instead of throwing, which
+				// would roll the cancellation back and leave the row `running` forever.
+				if (
+					updated.logicalRunId &&
+					!(await hasReservedSlotFor(
+						tx,
+						{
+							producerKind:
+								updated.type === "transfer" ? "bash" : (updated.type as "agent" | "bash"),
+							taskId: updated.id,
+							logicalRunId: updated.logicalRunId,
+							recipientId: updated.parentNarratorId,
+						},
+						"cancelled",
+					))
+				)
+					return updated;
 
 				// Transfer terminal notices reuse the existing bash publication channel.
 				if (updated.type === "transfer" && !updated.logicalRunId) {
@@ -2546,7 +2679,7 @@ export function createPostgresRuntimePublication(
 					eventKind: input.hasError ? "failed" : "completed",
 					resultRef: section.resultRef,
 					summary: summarize(
-						`[System] Background agent "${updated.title ?? updated.alias ?? updated.id}" (ID: ${updated.alias ?? updated.id}) ${terminalStatus}. Use Watch({ type: "agent", id: "${updated.alias ?? updated.id}" }) to read the stored result.`,
+						`[System] Background agent "${updated.title ?? updated.alias ?? updated.id}" (ID: ${updated.alias ?? updated.id}) ${terminalStatus}.`,
 					),
 				});
 				return { id: updated.id, parentNarratorId: updated.parentNarratorId };

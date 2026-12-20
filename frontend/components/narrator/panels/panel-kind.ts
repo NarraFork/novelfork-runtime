@@ -28,11 +28,12 @@ import { isToolEditReference, type ToolEditReference } from "../tool-call/tool-e
  *
  * - `chat`     — the primary narrator panel (a cluster's protagonist).
  * - `terminal` — a terminal; narrator-bound in the dock, config-bound in a workspace.
- * - `details` / `spec` / `git` / `browser` / `tasks` / `search` — singleton narrator resources.
+ * - `details` / `spec` / `git` / `browser` / `drawio` / `tasks` / `search` — singleton narrator resources.
  * - `userchat` — the human discussion room beside this narrator (people talking to
  *   each other; its content never enters the narrator's context unless someone
  *   forwards it explicitly).
  * - `timeline` — per-turn horizontal timeline of this agent and its subagents.
+ * - `communication` — the narrator's communication domain and explicit peer links.
  * - `appearance` — live typography controls for this transcript (font size / letter
  *   spacing / block spacing), so the reader can adjust while watching the effect.
  * - `subagent` — a multi-instance child-narrator session in the cluster's secondary area.
@@ -41,6 +42,9 @@ import { isToolEditReference, type ToolEditReference } from "../tool-call/tool-e
  * - `webview`  — a standalone webview (workspace only).
  * - `outline`  — a multi-instance outline page (or a space's pages, or the outline home):
  *   the router-free outline view, navigated inside the panel.
+ * - `team-attention` / `team-work` / `team-activity` — singleton team panels of a coordinator's
+ *   session (「等你处理」, the work list, the activity); only under `TeamSessionProvider`.
+ * - `team-item` — a multi-instance work item of the coordinator's team (one panel per item).
  * - `mock`     — TEMPORARY streaming harness (see `../mock/README-REMOVAL.md`).
  */
 export type PanelKind =
@@ -50,16 +54,22 @@ export type PanelKind =
 	| "spec"
 	| "git"
 	| "browser"
+	| "drawio"
 	| "tasks"
 	| "search"
 	| "userchat"
 	| "appearance"
 	| "timeline"
+	| "communication"
 	| "filetree"
 	| "subagent"
 	| "file"
 	| "knowledge"
 	| "outline"
+	| "team-attention"
+	| "team-work"
+	| "team-activity"
+	| "team-item"
 	| "webview"
 	| "plugin"
 	| "mock";
@@ -73,7 +83,7 @@ export type PanelKind =
  */
 export type ResourcePanelKind = Exclude<
 	PanelKind,
-	"chat" | "subagent" | "file" | "knowledge" | "outline" | "webview" | "plugin"
+	"chat" | "subagent" | "file" | "knowledge" | "outline" | "team-item" | "webview" | "plugin"
 >;
 
 /**
@@ -84,6 +94,14 @@ export type ResourcePanelKind = Exclude<
 export interface NarratorBoundPanelParams {
 	panelType: Exclude<PanelKind, "subagent" | "webview">;
 	narratorId: string;
+	/**
+	 * `drawio` only: which canvas this tab shows.
+	 *
+	 * Per-panel rather than global, because two canvas tabs may sit on two
+	 * different diagrams. Absent → the panel opens its empty state and lets the
+	 * reader pick or create one.
+	 */
+	drawioSessionId?: string;
 }
 
 /** Params carried by a multi-instance subagent session panel. */
@@ -257,6 +275,31 @@ export interface OutlinePanelParams extends OutlinePanelState {
 	hostNarratorId?: string;
 }
 
+/**
+ * Params carried by a team work item panel (multi-instance: one panel per item of the
+ * coordinator's team). `itemId` is resource identity and survives serialization; the team is
+ * the page's (`TeamSessionProvider`), never stored. `revising` is a one-shot request (opened
+ * from a card's 要求修改: the text opens at once), stripped before a layout is persisted.
+ */
+export interface TeamItemPanelParams {
+	panelType: "team-item";
+	itemId: string;
+	revising?: boolean;
+	/** Distinguishes one 要求修改 request from the next on an already open panel. */
+	revisingRequestId?: string;
+}
+
+/**
+ * Params carried by a singleton team panel. `fitHeight` asks 「等你处理」 to size its group to its
+ * content once (capped at {@link TEAM_ATTENTION_MAX_SHARE} of the surface): set when the panel
+ * is opened above the work list, cleared after the fit, so a size the reader chose is kept.
+ */
+export interface TeamPanelParams {
+	panelType: "team-attention" | "team-work" | "team-activity";
+	narratorId: string;
+	fitHeight?: boolean;
+}
+
 /** Params carried by a standalone terminal panel (workspace). */
 export interface StandaloneTerminalPanelParams {
 	panelType: "terminal";
@@ -281,6 +324,7 @@ export type AnyPanelParams =
 	| FilePanelParams
 	| KnowledgePanelParams
 	| OutlinePanelParams
+	| TeamItemPanelParams
 	| StandaloneTerminalPanelParams
 	| StandaloneWebviewPanelParams
 	| PluginDockPanelParams;
@@ -300,16 +344,22 @@ export const PANEL_COMPONENT: Record<PanelKind, string> = {
 	spec: "spec",
 	git: "git",
 	browser: "browser",
+	drawio: "drawio",
 	tasks: "tasks",
 	search: "search",
 	userchat: "userchat",
 	appearance: "appearance",
 	timeline: "timeline",
+	communication: "communication",
 	filetree: "filetree",
 	subagent: "subagent",
 	file: "file",
 	knowledge: "knowledge",
 	outline: "outline",
+	"team-attention": "team-attention",
+	"team-work": "team-work",
+	"team-activity": "team-activity",
+	"team-item": "team-item",
 	webview: "webview",
 	plugin: "plugin",
 	mock: "mock",
@@ -329,16 +379,22 @@ export const PANEL_DEFAULT_TITLE: Record<PanelKind, string> = {
 	spec: "Spec",
 	git: "Git",
 	browser: "Browser",
+	drawio: "draw.io",
 	tasks: "Tasks",
 	search: "Search",
 	userchat: "Discussion",
 	appearance: "Appearance",
 	timeline: "Timeline",
+	communication: "Communication topology",
 	filetree: "Files",
 	subagent: "Subagent",
 	file: "File",
 	knowledge: "Knowledge",
 	outline: "Outline",
+	"team-attention": "Needs you",
+	"team-work": "Work",
+	"team-activity": "Activity",
+	"team-item": "Work item",
 	webview: "Webview",
 	plugin: "Plugin",
 	mock: "Mock stream",

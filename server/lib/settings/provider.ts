@@ -9,6 +9,7 @@ import {
 	parseAutoModelValue,
 } from "@shared/auto-model";
 import { orderAutoCandidates } from "@shared/auto-route-strategy";
+import { normalizeCompactRetryLimit } from "@shared/compact-settings";
 import { DEFAULT_CONTEXT_THRESHOLDS } from "@shared/context-thresholds";
 import { ERROR_CATALOG } from "@shared/error-catalog";
 import { modelProfile } from "@shared/model-catalog/profile";
@@ -17,7 +18,12 @@ import { FOLLOW_PARENT_MODEL } from "@shared/model-inheritance";
 import { selectTokenDanceProtocol } from "@shared/tokendance";
 import { getCodexManager } from "../codex-manager";
 import { resolveCommandCodeToken } from "../commandcode-manager";
-import { peekCommandCodeModels } from "../commandcode-models";
+import {
+	captureCommandCodeModelOptions,
+	getCachedCommandCodeModel,
+	getCachedCommandCodeModels,
+	peekCommandCodeModels,
+} from "../commandcode-models";
 import { COMMAND_CODE_PREFIX } from "../commandcode-protocol";
 import { AppError, ValidationError } from "../errors";
 import {
@@ -27,6 +33,11 @@ import {
 	identifyModelValue,
 	resolveEffectiveModelCard,
 } from "../model-catalog";
+import {
+	captureModelOptionsArray,
+	optionInput,
+	registerModelOptionsCapture,
+} from "../model-options-contract";
 import { isNugCachedModelAvailable, resolveNugModelMeta } from "../nug-model-cache";
 import { registerModelListReader } from "../sourcing/model-list-readers";
 import { getTokenDanceCatalogModels, getTokenDanceRuntimeConfig } from "../tokendance-runtime";
@@ -162,12 +173,34 @@ registerExtraModelSource("tokendance", {
 registerCodexModelChecker((model) => getBuiltinCodexModels().includes(model));
 registerCodexModelLister(() => getBuiltinCodexModels().map((m) => `codex:${m}`));
 
-registerModelListReader("codex", () => getBuiltinCodexModels());
-registerModelListReader("tokendance", () => getTokenDanceCatalogModels().map((model) => model.id));
+// The options Worker loads Codex catalog variants itself; only send the tiny compatibility floor.
+registerModelOptionsCapture("codex", (group) =>
+	captureModelOptionsArray(FALLBACK_BUILTIN_CODEX_MODELS, (id) => optionInput(group, id)),
+);
+registerModelOptionsCapture("command-code", (group) =>
+	captureCommandCodeModelOptions(group, s().commandCode?.apiKey, s().commandCode?.baseUrl),
+);
+registerModelOptionsCapture("tokendance", (group) => {
+	const source = getTokenDanceRuntimeConfig() ? s().tokendance?.models : undefined;
+	const capture = captureModelOptionsArray(source, (model) => optionInput(group, model.id));
+	return {
+		...capture,
+		readSlice: (offset, limit) => {
+			const rows = capture.readSlice(offset, limit);
+			return rows.filter((_, index) =>
+				selectTokenDanceProtocol(source?.[offset + index]?.supported_protocols ?? []),
+			);
+		},
+	};
+});
+registerModelListReader("codex", () => getBuiltinCodexModels().map((id) => ({ id })));
+registerModelListReader("tokendance", () => getTokenDanceCatalogModels());
 // Keep Command Code's existing stale-while-revalidate semantics in its catalog owner.
 registerModelListReader("command-code", () => {
 	const config = s().commandCode;
-	return peekCommandCodeModels(config?.apiKey, config?.baseUrl).models;
+	return peekCommandCodeModels(config?.apiKey, config?.baseUrl).models.map(
+		(id) => getCachedCommandCodeModel(id) ?? { id },
+	);
 });
 
 export function registerOpenaiModelChecker(checker: (model: string) => boolean): void {
@@ -518,17 +551,19 @@ export function resolveAggregation(aggId: string, stickyProvider?: string): stri
 
 	const candidates = agg.models.filter((model) => !isModelProviderDisabled(model));
 	if (candidates.length === 0) return null;
+	const available = candidates.filter((model) => !isKnownUnavailableNugConcreteModel(model));
+	const pool = available.length > 0 ? available : candidates;
 
 	if (agg.routingMode === "balanced") {
 		// Balanced: the member order sets the round-robin starting sequence, and the
 		// sticky provider keeps a given session pinned to the member it landed on so
 		// its cache/context stays warm across turns.
 		if (stickyProvider) {
-			const stickyMatch = candidates.find((m) => parseModelId(m).provider === stickyProvider);
+			const stickyMatch = pool.find((m) => parseModelId(m).provider === stickyProvider);
 			if (stickyMatch) return stickyMatch;
 		}
 		const idx = aggRoundRobin.get(aggId) ?? 0;
-		const model = candidates[idx % candidates.length];
+		const model = pool[idx % pool.length];
 		aggRoundRobin.set(aggId, idx + 1);
 		return model;
 	}
@@ -538,7 +573,7 @@ export function resolveAggregation(aggId: string, stickyProvider?: string): stri
 	// first" contract holds — reordering members (or re-enabling a higher-priority
 	// one) takes effect on the next request instead of being pinned to whatever the
 	// session happened to use last.
-	return candidates[0];
+	return pool[0];
 }
 
 /**
@@ -860,16 +895,12 @@ export function resolveEffectiveModel(
 	return raw;
 }
 
-/**
- * Command Code 的模型来自上游目录（`GET /provider/v1/models`），这里只读它已有的缓存：
- * `peekCommandCodeModels` 立刻返回（命中、过期旧值或空），并在需要时补一次去重的后台拉取，
- * 所以这条同步路径不会被上游延迟拖住。未启用或没有凭据时没有模型。
- */
+/** Published directory only; settings/model-list management owns auth checks and refreshes. */
 function listCommandCodeModelValues(): string[] {
 	const config = s().commandCode;
 	if (config?.disabled) return [];
-	return peekCommandCodeModels(config?.apiKey, config?.baseUrl).models.map(
-		(model) => `${COMMAND_CODE_PREFIX}:${model}`,
+	return getCachedCommandCodeModels(config?.apiKey, config?.baseUrl).map(
+		(model) => `${COMMAND_CODE_PREFIX}:${model.id}`,
 	);
 }
 
@@ -919,16 +950,17 @@ export function getVisibleModels(): string[] {
  * subagents should not be offered NUG models explicitly marked unavailable.
  * Unknown cache state remains visible for compatibility with legacy gateways.
  */
+function isKnownUnavailableNugConcreteModel(model: string): boolean {
+	const colon = model.indexOf(":");
+	if (colon <= 0) return false;
+	const prefix = model.slice(0, colon);
+	const config = getNugProviderConfig(prefix);
+	if (!config) return false;
+	return isNugCachedModelAvailable(config.id, model.slice(colon + 1)) === false;
+}
+
 export function getSubagentVisibleModels(): string[] {
-	const concrete = getVisibleModels().filter((model) => {
-		const colon = model.indexOf(":");
-		if (colon <= 0) return true;
-		const prefix = model.slice(0, colon);
-		const config = getNugProviderConfig(prefix);
-		if (!config) return true;
-		const nugModelId = model.slice(colon + 1);
-		return isNugCachedModelAvailable(config.id, nugModelId) !== false;
-	});
+	const concrete = getVisibleModels().filter((model) => !isKnownUnavailableNugConcreteModel(model));
 	// Every auto:<model> some provider serves now, so subagents may name it and pools may hold it.
 	const auto = legacyAutoPrefixInUse() ? [] : listAutoModelIds().map(autoModelValue);
 	return [...auto, ...concrete];
@@ -1494,6 +1526,10 @@ export function getAutoCompactKeepPairs(): number {
 		return DEFAULT_AUTO_COMPACT_KEEP_PAIRS;
 	}
 	return Math.max(1, Math.min(25, Math.floor(configured)));
+}
+
+export function getCompactMaxRetries(): number {
+	return normalizeCompactRetryLimit(s().agent.compactMaxRetries);
 }
 
 /**
