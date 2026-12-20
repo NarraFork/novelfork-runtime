@@ -296,7 +296,7 @@ export interface ExactRowProps {
 	 */
 	resolveRowToolActions?: (rowKey: string) => VListRowToolActions | undefined;
 	/** Submit the subagent-recovery card's selection (mutation lives outside vlist/). */
-	onResumeSubagentRecovery?: (messageId: string, specKey: string, mode: "notify" | "await") => void;
+	onResumeSubagentRecovery?: (messageId: string, specKey: string, mode: "notify" | "watch") => void;
 	/**
 	 * Close the subagent-recovery card without resuming anything (mutation lives
 	 * outside vlist/). Absent → the card paints no close button at all.
@@ -429,6 +429,10 @@ export const ExactRow = memo(
 		onQuoteJump,
 	}: ExactRowProps) {
 		const extra = resolveRenderExtra(item.spec);
+		const translationSource = item.spec.reasoningTranslationSources?.[0];
+		if (translationSource) extra.reasoningTranslationSource = translationSource;
+		if (item.spec.reasoningTranslationEvidence)
+			extra.reasoningTranslationEvidence = item.spec.reasoningTranslationEvidence;
 		const resolveContentTarget: ContentTargetResolver = (target) =>
 			resolveInjectionOpener(target, injectionNavigation);
 		const kind = item.spec.kind;
@@ -579,6 +583,9 @@ export const ExactRow = memo(
 					if (subToolActions?.onViewSubagentSession) {
 						subExtra.onOpenSession = subToolActions.onViewSubagentSession;
 					}
+					if (subToolActions?.onViewNestedSession) {
+						subExtra.onOpenNestedSession = subToolActions.onViewNestedSession;
+					}
 					if (viewControls) {
 						const subData = cardData as { resultText?: unknown; agentType?: unknown };
 						const description =
@@ -706,7 +713,7 @@ export const ExactRow = memo(
 			const messageId = sourceIds[0];
 			if (messageId && onResumeSubagentRecovery) {
 				const specKey = item.spec.key;
-				extra.onResume = (mode: "notify" | "await") =>
+				extra.onResume = (mode: "notify" | "watch") =>
 					onResumeSubagentRecovery(messageId, specKey, mode);
 			}
 			if (messageId && onDismissSubagentRecovery) {
@@ -808,6 +815,9 @@ export const ExactRow = memo(
 		if (kind === "subagent-card") {
 			if (interaction?.toolActions?.onViewSubagentSession) {
 				extra.onOpenSession = interaction.toolActions.onViewSubagentSession;
+			}
+			if (interaction?.toolActions?.onViewNestedSession) {
+				extra.onOpenNestedSession = interaction.toolActions.onViewNestedSession;
 			}
 			// Prompt fold. Same story as onOpenSession: RenderSubagent drew the
 			// chevron row but nothing supplied the handler, so clicking it did
@@ -1105,6 +1115,8 @@ export const ExactRow = memo(
 		prev.item.spec.key === next.item.spec.key &&
 		prev.item.spec.kind === next.item.spec.kind &&
 		prev.item.spec.opts === next.item.spec.opts &&
+		prev.item.spec.reasoningTranslationSources === next.item.spec.reasoningTranslationSources &&
+		prev.item.spec.reasoningTranslationEvidence === next.item.spec.reasoningTranslationEvidence &&
 		prev.item.spec.lifecycleId === next.item.spec.lifecycleId &&
 		// Painted as `data-nf-unit` (the LOD-independent row identity), so a change
 		// must reach the DOM even though it affects nothing else.

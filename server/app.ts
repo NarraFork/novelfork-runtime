@@ -1,5 +1,5 @@
 import { count } from "drizzle-orm";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { cors } from "hono/cors";
 import { matchedRoutes } from "hono/route";
 import type { UnofficialStatusCode } from "hono/utils/http-status";
@@ -7,15 +7,18 @@ import { db } from "./db";
 import { users } from "./db/schema";
 import { buildAppErrorResponse, toErrorPayload } from "./lib/app-error-response";
 import { normalizeConfiguredOrigins, resolveAllowedCorsOrigin } from "./lib/cors-origin";
+import { getDbReadAbortDiagnostics } from "./lib/db-worker/read-diagnostics";
 import { DiskSpaceError, isDiskFullError } from "./lib/disk-safety";
 import { catalogError } from "./lib/errors";
 import { stallTimeBetween, trackInFlight } from "./lib/event-loop-monitor";
 import { gitAvailable, recheckGit } from "./lib/git-status";
+import { generateId } from "./lib/id";
 import { logger } from "./lib/logger";
 import { narratorPrincipalOf } from "./lib/narrator-access";
 import { getRuntimeEnvironment } from "./lib/platform";
 import { getRuntimeProductIntegration } from "./lib/product-host";
 import { setProviderBalanceEngine } from "./lib/provider-balance-engine";
+import { readFanoutHttpMiddleware } from "./lib/read-fanout-diagnostics";
 import { claimRevealToken, REVEAL_CLAIM_PATH } from "./lib/reveal-protocol";
 import { handleGracefullyShutdownRequest } from "./lib/server-restart";
 import { settings } from "./lib/settings";
@@ -38,6 +41,7 @@ import { dashboardRoutes } from "./routes/dashboard";
 import { deepseekRoutes } from "./routes/deepseek";
 import { dependencyRoutes } from "./routes/dependencies";
 import { deviceRoutes } from "./routes/devices";
+import { diagnosticsRoutes } from "./routes/diagnostics";
 import { editorDocumentRoutes } from "./routes/editor-documents";
 import executionLogRoutes from "./routes/execution-log";
 import { executorBootstrapRoutes } from "./routes/executor-bootstrap";
@@ -56,7 +60,7 @@ import { knowledgeRoutes } from "./routes/knowledge";
 import { knowledgePackRoutes } from "./routes/knowledge-packs";
 import { learningRoutes } from "./routes/learning";
 import licenseRoutes from "./routes/licenses";
-import { mcpRoutes } from "./routes/mcp";
+import { mcpOAuthCallbackRoutes, mcpRoutes } from "./routes/mcp";
 import { modelCatalogRoutes } from "./routes/model-catalog";
 import { narratorAttachmentRoutes } from "./routes/narrator-attachments";
 import { narratorTimelineRoutes } from "./routes/narrator-timeline";
@@ -73,6 +77,7 @@ import { opencodeRoutes } from "./routes/opencode";
 import { outlineRoutes } from "./routes/outline";
 import { pluginUiRoutes } from "./routes/plugin-ui";
 import { pluginRoutes } from "./routes/plugins";
+import { projectTeamRoutes } from "./routes/project-teams";
 import { projectRoutes } from "./routes/projects";
 import { promptLibraryRoutes } from "./routes/prompt-library";
 import { promptOptimizeRoutes } from "./routes/prompt-optimize";
@@ -92,6 +97,7 @@ import { sessionInterchangeRoutes } from "./routes/session-interchange";
 import { settingsRoutes } from "./routes/settings";
 import { shareRoutes } from "./routes/shares";
 import { skillRoutes } from "./routes/skills";
+import { sourcingRoutes } from "./routes/sourcing";
 import { specRoutes } from "./routes/spec";
 import { speechRoutes } from "./routes/speech";
 import { handleSsoCallback, ssoRoutes } from "./routes/sso";
@@ -103,6 +109,7 @@ import { tlsRoutes } from "./routes/tls";
 import { tokendanceRoutes } from "./routes/tokendance";
 import { traitLayerRoutes } from "./routes/trait-layers";
 import { tutorialRoutes } from "./routes/tutorial";
+import { unattendedRoutes } from "./routes/unattended";
 import { localPeerUpdateRoutes, updateRoutes } from "./routes/update";
 import { uploadRoutes } from "./routes/uploads";
 import usageHistoryRoutes from "./routes/usage-history";
@@ -132,6 +139,57 @@ const productIntegration = getRuntimeProductIntegration();
 const productApp = app as unknown as Hono;
 
 const SLOW_API_REQUEST_MS = 1_000;
+const HTTP_LOG_METHOD_MAX_LENGTH = 32;
+const HTTP_LOG_PATH_MAX_LENGTH = 1_024;
+
+// Context-local correlation also covers errors before the API timer starts. Never attach
+// request fields to an Error: the same error may be observed by concurrent requests.
+const httpRequestLogContexts = new WeakMap<
+	Context<AppEnv>,
+	{ httpRequestId?: string; startedAt?: number }
+>();
+
+function httpRequestLogContext(c: Context<AppEnv>) {
+	let context = httpRequestLogContexts.get(c);
+	if (!context) {
+		context = {};
+		httpRequestLogContexts.set(c, context);
+		try {
+			context.httpRequestId = generateId();
+		} catch {
+			// Correlation is best-effort; retain this context without retrying the ID factory.
+		}
+	}
+	return context;
+}
+
+function httpRequestLogFields(c: Context<AppEnv>, endedAt?: number) {
+	const context = httpRequestLogContext(c);
+	const durationMs =
+		context.startedAt === undefined
+			? undefined
+			: Math.round(((endedAt ?? performance.now()) - context.startedAt) * 100) / 100;
+	return {
+		...(context.httpRequestId ? { httpRequestId: context.httpRequestId } : {}),
+		method: c.req.method.slice(0, HTTP_LOG_METHOD_MAX_LENGTH),
+		path: c.req.path.slice(0, HTTP_LOG_PATH_MAX_LENGTH),
+		requestAborted: c.req.raw.signal.aborted,
+		...(durationMs !== undefined && Number.isFinite(durationMs) ? { durationMs } : {}),
+	};
+}
+
+function dbReadErrorLogFields(error: unknown) {
+	try {
+		if (!(error instanceof Error) || !("code" in error) || error.code !== "DB_READ_ABORTED") {
+			return {};
+		}
+		const dbRead = getDbReadAbortDiagnostics(error);
+		return { errorCode: "DB_READ_ABORTED", ...(dbRead ? { dbRead } : {}) };
+	} catch {
+		// Diagnostics must not turn an unusual error code/getter into another request failure.
+		return {};
+	}
+}
 
 /*
  * `frame-ancestors` for the SPA shell — who may embed this app in a frame.
@@ -169,6 +227,9 @@ app.use("*", async (c, next) => {
 	c.res.headers.set("Content-Security-Policy", existing ? `${existing}; ${directive}` : directive);
 });
 
+// Establish attribution before API middleware/authentication; control routes exclude auth reads too.
+app.use("/api/*", readFanoutHttpMiddleware);
+
 /*
  * Cross-origin policy for `/api/*`.
  *
@@ -178,7 +239,7 @@ app.use("*", async (c, next) => {
  *     construction, and its desktop origin contains a per-webview random UUID that
  *     cannot be configured ahead of time.
  *  2. The former dev value was `http://localhost:5173`, while this repo's Vite dev
- *     server runs on 7778 (`frontend/vite.config.ts`). That mismatch was invisible
+ *     server runs on 41221 (`frontend/vite.config.ts`). That mismatch was invisible
  *     because development is same-origin through Vite's proxy, so the branch had
  *     simply never been exercised — a good illustration of why this decision belongs
  *     in a tested function rather than inline.
@@ -249,6 +310,7 @@ app.use(
 
 app.use("/api/*", async (c, next) => {
 	const startedAt = performance.now();
+	httpRequestLogContext(c).startedAt = startedAt;
 	const done = trackInFlight(`${c.req.method} ${c.req.path}`);
 	// SQL tracing (NF_SQL_TRACE): every statement this request runs is attributed to this span.
 	// The label is refined to the matched route pattern once routing has happened.
@@ -280,8 +342,7 @@ app.use("/api/*", async (c, next) => {
 			// stalledMs ≈ durationMs: the main thread was blocked (by this request or another, see
 			// "Event loop lag detected"). stalledMs ≈ 0: the request itself awaited slow work.
 			logger.warn("Slow API request", {
-				method: c.req.method,
-				path: c.req.path,
+				...httpRequestLogFields(c, endedAt),
 				status: c.res.status,
 				durationMs,
 				...stallTimeBetween(startedAt, endedAt),
@@ -392,6 +453,10 @@ setProviderBalanceEngine(builtinApikeyQuotaEngine);
 // a NarraFork session. Consent explicitly requires a first-party session.
 app.route("/api/oauth", oauthRoutes);
 
+// Public: redirect target for OAuth authorization of external MCP servers. Only a
+// single-use `state` minted by an admin's authorization request is accepted.
+app.route("/api/mcp/oauth", mcpOAuthCallbackRoutes);
+
 // Versioned external resource facade. It is mounted before the session-only gate,
 // but the router itself requires an OAuth principal and enforces scope + resource ownership.
 app.route("/api/external/v1", externalV1Routes);
@@ -463,6 +528,7 @@ app.use("/api/*", async (c, next) => {
 	throw catalogError("GIT_NOT_INSTALLED");
 });
 
+app.route("/api/projects", projectTeamRoutes);
 app.route("/api/projects", projectRoutes);
 app.route("/api/containers", containerRoutes);
 productIntegration.mountAuthenticatedRoutes?.(productApp);
@@ -486,6 +552,7 @@ app.route("/api/settings/tls", tlsRoutes);
 app.route("/api/learning", learningRoutes);
 app.route("/api/tutorial", tutorialRoutes);
 app.route("/api/admin", adminRoutes);
+app.route("/api/diagnostics", diagnosticsRoutes);
 app.route("/api/search", searchRoutes);
 app.route("/api/session-interchange", sessionInterchangeRoutes);
 app.route("/api/mcp", mcpRoutes);
@@ -518,6 +585,7 @@ app.route("/api/opencode", opencodeRoutes);
 app.route("/api/codex", codexRoutes);
 app.route("/api/credential-transfer", credentialTransferRoutes);
 app.route("/api/provider-keys", providerKeyRoutes);
+app.route("/api/sourcing", sourcingRoutes);
 app.route("/api/commandcode", commandCodeRoutes);
 app.route("/api/gemini", geminiRoutes);
 app.route("/api/anthropic", anthropicRoutes);
@@ -538,6 +606,7 @@ app.route("/api/scheduled-tasks", scheduledTaskRoutes);
 app.route("/api/hooks", hookRoutes);
 app.route("/api/update", updateRoutes);
 app.route("/api/system/lifecycle", systemLifecycleRoutes);
+app.route("/api/system/unattended", unattendedRoutes);
 app.route("/api/vnet", vnetRoutes);
 app.route("/api/usage-history", usageHistoryRoutes);
 app.route("/api/execution-log", executionLogRoutes);
@@ -557,10 +626,15 @@ app.onError((err, c) => {
 	// The client went away (closed the page, switched narrators) and the abort surfaced from
 	// whatever the handler awaited. Not a server fault, and nobody receives this response.
 	if (c.req.raw.signal.aborted && (err as Error).name === "AbortError") {
-		logger.debug("Request aborted by client", { path: c.req.path, error: String(err) });
+		logger.debug("Request aborted by client", { ...httpRequestLogFields(c), error: String(err) });
 		return c.body(null, 499 as UnofficialStatusCode);
 	}
-	logger.error("Unhandled error", { error: String(err), stack: (err as Error).stack });
+	logger.error("Unhandled error", {
+		...httpRequestLogFields(c),
+		...dbReadErrorLogFields(err),
+		error: String(err),
+		stack: (err as Error).stack,
+	});
 	// The message stays deliberately generic (an unhandled error may quote internals), but it
 	// still carries a code so the client can localize it rather than print English.
 	//

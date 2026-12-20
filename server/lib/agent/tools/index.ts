@@ -2,7 +2,6 @@ import { getRuntimeProductIntegration } from "@server/lib/product-host";
 import { type ToolProvider, toolRegistry } from "../tool-registry";
 import type { ToolDefinition } from "../types";
 import { askUserQuestionTool } from "./ask-user-question";
-import { awaitTool } from "./await";
 import { bashTool } from "./bash";
 import { browserTool } from "./browser";
 import { contextAskTool } from "./context-ask";
@@ -51,10 +50,12 @@ import { switchDeviceTool } from "./switch-device";
 import { switchWorkingDirectoryTool } from "./switch-working-directory";
 import { agentTool } from "./task";
 import { taskReflectConfirmTool, taskReflectReviseTool } from "./task-reflection";
+import { teamTool } from "./team";
 import { teamStatusTool } from "./team-status";
 import { terminalTool } from "./terminal";
 import { toolSearchTool } from "./tool-search";
 import { transferFileTool } from "./transfer-file";
+import { watchTool } from "./watch";
 import { webFetchTool } from "./web-fetch";
 import { webSearchTool } from "./web-search";
 import { agentWorktreeTools, worktreeTool } from "./worktree";
@@ -151,10 +152,11 @@ const coreProvider: ToolProvider = {
 			exitPlanModeTool,
 			agentTool,
 			stopTool,
-			awaitTool,
+			watchTool,
 			contextAskTool,
 			sendTool,
 			teamStatusTool,
+			teamTool,
 			askUserQuestionTool,
 			questionTool,
 			skillTool,
