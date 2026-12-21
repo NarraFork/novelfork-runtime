@@ -36,11 +36,28 @@ export interface SettingsHostGroup {
 
 export interface SettingsHostExtension {
 	readonly groups?: readonly SettingsHostGroup[];
+	/** 仅在主动打开时显示向导，避免未完成的向导占用设置导航。 */
+	readonly manualSetupWizard?: boolean;
+	readonly projectDirRecommendation?: {
+		readonly label: string;
+		readonly description: string;
+		readonly load: () => Promise<string>;
+	};
+	readonly initialModelNotice?: (model: string | null) => string;
 	/** 宿主（插件）贡献、可供自定义子代理勾选的额外工具名；编辑器在通用工具后列出。 */
 	readonly subagentTools?: readonly string[];
 	readonly AppearanceSection?: ComponentType;
 	readonly hidePluginThemes?: boolean;
 	readonly About?: ComponentType;
+}
+
+export function showEmbeddedWizard(
+	extension: SettingsHostExtension | null,
+	isAdmin: boolean,
+	opened: boolean,
+	pending: boolean,
+): boolean {
+	return !!extension && isAdmin && (opened || (!extension.manualSetupWizard && pending));
 }
 
 export const SETTINGS_HOST_PAGE_PREFIX = "/settings/host/";

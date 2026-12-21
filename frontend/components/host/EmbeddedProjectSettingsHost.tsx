@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { Divider, Stack, Text, Title } from "@mantine/core";
 import { useTranslation } from "react-i18next";
 import { RuntimeFrontendHostProviders } from "./RuntimeFrontendHostProviders";
-import { ProjectRoutinesPanel } from "../project/ProjectRoutinesModal";
+import { ProjectRoutinesList } from "../project/ProjectRoutinesList";
 import { ProjectSkillsManager } from "../project/ProjectSkillsManager";
 
 export interface EmbeddedProjectSettingsHostProps {
@@ -50,7 +50,7 @@ export function EmbeddedProjectSettingsHost({
 					<div>
 						<Title order={4}>{t("routinesTitle")}</Title>
 					</div>
-					<ProjectRoutinesPanel projectId={projectId} enabled />
+					<ProjectRoutinesList projectId={projectId} canManage />
 				</Stack>
 			</div>
 		</RuntimeFrontendHostProviders>

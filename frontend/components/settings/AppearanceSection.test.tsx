@@ -122,6 +122,8 @@ function baseProps(hidePluginThemes?: boolean) {
 		setCenteredColumn: () => {},
 		lodAltGesture: false,
 		setLodAltGesture: () => {},
+		roundFolding: false,
+		setRoundFolding: () => {},
 	};
 }
 

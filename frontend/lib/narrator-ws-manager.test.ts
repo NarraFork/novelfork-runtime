@@ -126,6 +126,9 @@ describe("late completion intent", () => {
 		route._dispatch({ ...done, subscriptionRequestId: "removed-subscription" });
 		await Promise.resolve();
 		expect(seen).toEqual([state, { ...done, type: "status_notification" }]);
+	});
+});
+
 class LeaseTestManager extends NarratorWSManager {
 	connectCalls = 0;
 	disconnectCalls = 0;

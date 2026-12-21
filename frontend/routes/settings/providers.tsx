@@ -82,10 +82,12 @@ import {
 	useSettingsFeatureCapability,
 } from "../../hooks/usePlatform";
 import { invalidateQuotaSnapshots } from "../../hooks/useQuotaSnapshots";
+import { RUNTIME_SETTINGS_QUERY_KEY } from "../../hooks/useRuntimeSettings";
 import { api } from "../../lib/api";
 import type { ModelOption } from "../../lib/constants";
 import { replaceCurrentHistoryState } from "../../lib/history-entry";
 import { SAFE_AREA_INSET_BOTTOM } from "../../lib/safe-area";
+import { useSettingsHostExtension } from "../../lib/settings-host-extension";
 import { normalizeUrlProtocol } from "../../lib/url";
 
 export const Route = createFileRoute("/settings/providers")({
@@ -155,6 +157,7 @@ export function SettingsProvidersPage() {
 	const confirm = useConfirmDialog();
 	const qc = useQueryClient();
 	const settingsFeatureCapability = useSettingsFeatureCapability();
+	const initialModelNotice = useSettingsHostExtension()?.initialModelNotice;
 	const nugRefreshCapability = useProviderModelRefreshCapability("nug");
 	const isMobile = useMediaQuery(MOBILE_VIEWPORT_MEDIA_QUERY) ?? false;
 	const isAddingProvider = useRouterState({
@@ -586,6 +589,16 @@ export function SettingsProvidersPage() {
 					}),
 				onSaved: applyServerSettings,
 				onRefreshed: applyServerSettings,
+				onInitialModel:
+					initialModelNotice &&
+					((model) => {
+						void qc.invalidateQueries({ queryKey: RUNTIME_SETTINGS_QUERY_KEY });
+						notifications.show({
+							message: initialModelNotice(model),
+							color: model ? "green" : "yellow",
+							autoClose: model ? 2500 : false,
+						});
+					}),
 				messages: {
 					invalidDraft: t("addProviderInvalidDraft"),
 					prefixConflict: (prefix) =>
@@ -594,7 +607,7 @@ export function SettingsProvidersPage() {
 				},
 			});
 		},
-		[settingsFeatureCapability.patchSupported, qc, t],
+		[settingsFeatureCapability.patchSupported, qc, t, initialModelNotice],
 	);
 
 	const handleAddProvider = useCallback(

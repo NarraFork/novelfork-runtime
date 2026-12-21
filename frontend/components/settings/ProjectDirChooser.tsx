@@ -5,6 +5,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { PROJECT_DIR_STATUS_QUERY_KEY, useProjectDirStatus } from "../../hooks/useProjectDirStatus";
 import { api } from "../../lib/api";
+import { useSettingsHostExtension } from "../../lib/settings-host-extension";
 import { DirectoryBrowserModal } from "../common/DirectoryPicker";
 
 /**
@@ -21,9 +22,17 @@ export function ProjectDirChooser() {
 	const qc = useQueryClient();
 	const { status } = useProjectDirStatus();
 	const [browseOpen, setBrowseOpen] = useState(false);
-	const { data: candidateData, isLoading: candidatesLoading } = useQuery({
-		queryKey: ["project-dir-candidates"],
-		queryFn: api.fsProjectDirCandidates,
+	const recommendation = useSettingsHostExtension()?.projectDirRecommendation;
+	const {
+		data: candidateData,
+		isLoading: candidatesLoading,
+		isError,
+	} = useQuery({
+		queryKey: ["project-dir-candidates", recommendation ? "host" : "home"],
+		queryFn: async () =>
+			recommendation
+				? { candidates: [{ path: await recommendation.load(), repoCount: 0, conventional: false }] }
+				: api.fsProjectDirCandidates(),
 		staleTime: 60_000,
 	});
 	const candidates = candidateData?.candidates ?? [];
@@ -46,7 +55,7 @@ export function ProjectDirChooser() {
 					{t("defaultProjectDir")}
 				</Text>
 				<Text size="xs" c="dimmed">
-					{t("projectDirChooserDesc")}
+					{recommendation ? recommendation.label : t("projectDirChooserDesc")}
 				</Text>
 			</div>
 
@@ -75,7 +84,7 @@ export function ProjectDirChooser() {
 			{candidates.length > 0 && (
 				<Stack gap={4}>
 					<Text size="xs" c="dimmed">
-						{t("projectDirCandidates")}
+						{recommendation?.description ?? t("projectDirCandidates")}
 					</Text>
 					{candidates.map((candidate) => {
 						const selected = candidate.path === current;
@@ -110,7 +119,12 @@ export function ProjectDirChooser() {
 					})}
 				</Stack>
 			)}
-			{!candidatesLoading && candidates.length === 0 && !current && (
+			{recommendation && isError && (
+				<Text role="alert" size="xs" c="orange">
+					{t("common:unexpectedError")} · {t("projectDirBrowse")}
+				</Text>
+			)}
+			{!recommendation && !candidatesLoading && candidates.length === 0 && !current && (
 				<Text size="xs" c="dimmed">
 					{t("projectDirNoCandidates")}
 				</Text>

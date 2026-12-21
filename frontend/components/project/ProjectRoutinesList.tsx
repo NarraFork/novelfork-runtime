@@ -19,6 +19,7 @@ import {
 	useSetProjectRoutineMode,
 	useToggleProjectRoutine,
 } from "../../hooks/useRoutines";
+import { routineDisplayName } from "../../lib/routine-display";
 
 function routineOverrideToAction(value: string): "enable" | "disable" | "reset" | null {
 	switch (value) {
@@ -113,7 +114,9 @@ export function ProjectRoutinesList({
 								<Stack gap={2} style={{ minWidth: 0, flex: 1 }}>
 									<Group gap="xs" wrap="nowrap">
 										<Text size="sm" fw={500} truncate>
-											{routine.type === "command" ? `/${routine.name}` : routine.name}
+											{routine.type === "command"
+												? `/${routine.name}`
+												: routineDisplayName(routine, locale)}
 										</Text>
 										<Badge size="xs" variant="light" color="gray" tt="none">
 											{ts(`routineType.${routine.type}`)}

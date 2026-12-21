@@ -15,6 +15,8 @@ export interface ProviderCreateDependencies {
 	refreshModels(id: string, protocol: AddProviderType): Promise<unknown>;
 	onSaved(settings: Record<string, unknown>): void;
 	onRefreshed(settings: Record<string, unknown>): void;
+	/** 嵌入宿主选择启用：首次添加时用新服务商的对话模型补全空白默认值。 */
+	onInitialModel?: (model: string | null) => void;
 	messages: {
 		invalidDraft: string;
 		prefixConflict: (prefix: string) => string;
@@ -136,6 +138,41 @@ async function saveProvider(
 	return saved;
 }
 
+// 与 useAllModels 一致，使用已保存的前缀和按服务商分组的目录，不能取其他服务商的第一项。
+function firstChatModel(settings: Record<string, unknown>, id: string): string | undefined {
+	const state = providersStateFromSettings(settings);
+	const custom = state.customApiProviders.find((p) => p.id === id);
+	const provider = custom ?? state.nugProviders.find((p) => p.id === id);
+	if (!provider?.prefix || provider.disabled || state.disabledProviders.has(provider.prefix))
+		return;
+	const family = !custom
+		? "nug"
+		: custom.protocol === "anthropic-messages"
+			? "anthropic"
+			: custom.protocol === "gemini-compatible"
+				? "gemini"
+				: "openai";
+	const groups = settings[`${family}ModelsGrouped`];
+	if (!Array.isArray(groups)) return;
+	const models = groups.find((group) => group?.providerId === id)?.models;
+	if (!Array.isArray(models)) return;
+	for (const model of models) {
+		if (!model?.id || typeof model.id !== "string" || !model.id.trim()) continue;
+		if (model.available === false || model.disabled || model.supportsChat === false) continue;
+		const value = `${provider.prefix}:${model.id}`;
+		if (state.hiddenModels.has(value)) continue;
+		// 兼容接口通常只有 id，没有能力标记。排除常见的非对话端点。
+		const nonChat =
+			/(?:^|[\W_])(?:embed(?:ding)?s?|rerank(?:er)?|image|imagen|dall-e|video|veo|sora|tts|asr|whisper|transcribe|moderation|audio|realtime|bge)(?:[\W_]|$)/i;
+		if (
+			model.supportsChat !== true &&
+			(nonChat.test(model.type) || nonChat.test(model.model ?? model.id))
+		)
+			continue;
+		return value;
+	}
+}
+
 /** Save only the new provider against persisted settings, then refresh its confirmed identity. */
 export async function createProviderAndRefresh(
 	id: string,
@@ -147,7 +184,30 @@ export async function createProviderAndRefresh(
 	const saved = await serializeSave(() => saveProvider(id, draft, local, deps));
 	try {
 		await deps.refreshModels(saved.providerId, saved.protocol);
-		deps.onRefreshed(await deps.getSettings());
+		// 批量导入可能并发完成，串行复读最新设置再补选，不能覆盖先完成的选项。
+		await serializeSave(async () => {
+			let settings = await deps.getSettings();
+			const agent = settings.agent as { defaultModel?: string } | undefined;
+			if (deps.onInitialModel && !agent?.defaultModel?.trim()) {
+				const model = firstChatModel(settings, saved.providerId);
+				let selected = false;
+				if (model) {
+					try {
+						settings = await deps.updateSettings({
+							agent: { defaultModel: model, summaryModel: model },
+						});
+						const updated = settings.agent as
+							| { defaultModel?: string; summaryModel?: string }
+							| undefined;
+						selected = updated?.defaultModel === model && updated.summaryModel === model;
+					} catch {
+						// 服务商已保存，选模失败应提醒手动选择，而不是要求重新添加。
+					}
+				}
+				deps.onInitialModel(selected && model ? model : null);
+			}
+			deps.onRefreshed(settings);
+		});
 		return { providerId: saved.providerId };
 	} catch (refreshError) {
 		return { providerId: saved.providerId, refreshError };

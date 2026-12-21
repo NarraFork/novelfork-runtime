@@ -4,6 +4,7 @@ import {
 	findSettingsHostPage,
 	type SettingsHostExtension,
 	settingsHostPagePath,
+	showEmbeddedWizard,
 	visibleSettingsHostGroups,
 } from "./settings-host-extension";
 
@@ -27,6 +28,18 @@ const extension: SettingsHostExtension = {
 		},
 	],
 };
+
+describe("宿主设置向导", () => {
+	test("向导未完成时仍保留设置导航，管理员可主动打开和退出", () => {
+		const manual = { manualSetupWizard: true };
+		expect(showEmbeddedWizard(manual, true, false, true)).toBe(false);
+		expect(showEmbeddedWizard(manual, true, true, true)).toBe(true);
+		expect(showEmbeddedWizard(manual, true, false, false)).toBe(false);
+		expect(showEmbeddedWizard(manual, false, true, true)).toBe(false);
+		expect(showEmbeddedWizard(null, true, true, true)).toBe(false);
+		expect(showEmbeddedWizard(extension, true, false, true)).toBe(true);
+	});
+});
 
 describe("visibleSettingsHostGroups", () => {
 	test("管理员看到全部页面与分组", () => {

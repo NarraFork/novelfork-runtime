@@ -61,6 +61,76 @@ function savedRecords(payload: Record<string, unknown>, field = "customApiProvid
 	return payload[field] as Record<string, unknown>[];
 }
 
+describe("嵌入宿主首次添加服务商", () => {
+	test("只选新增服务商的第一个可用对话模型，保存并通知", async () => {
+		const f = fixture({
+			agent: { defaultModel: "", hiddenModels: ["example:hidden"] },
+			openaiModelsGrouped: [
+				{ providerId: "old", models: [{ id: "old-model" }] },
+				{
+					providerId: "new",
+					models: [
+						{ id: "text-embedding-3" },
+						{ id: "gpt-image-1" },
+						{ id: "hidden" },
+						{ id: "offline", available: false },
+						{ id: "first" },
+						{ id: "second" },
+					],
+				},
+			],
+		});
+		const notices: (string | null)[] = [];
+		f.deps.onInitialModel = (model) => notices.push(model);
+		await createProviderAndRefresh("new", draft, emptyLocal(), f.deps);
+		expect(f.payloads[1]).toEqual({
+			agent: { defaultModel: "example:first", summaryModel: "example:first" },
+		});
+		expect(notices).toEqual(["example:first"]);
+	});
+
+	test("已选模型不覆盖，空目录不写设置", async () => {
+		for (const defaultModel of ["old:chosen", ""]) {
+			const f = fixture({
+				agent: { defaultModel },
+				openaiModelsGrouped: [{ providerId: "new", models: defaultModel ? [{ id: "chat" }] : [] }],
+			});
+			const notices: (string | null)[] = [];
+			f.deps.onInitialModel = (model) => notices.push(model);
+			await createProviderAndRefresh("new", draft, emptyLocal(), f.deps);
+			expect(f.payloads).toHaveLength(1);
+			expect(notices).toEqual(defaultModel ? [] : [null]);
+		}
+	});
+
+	test("NUG 保留渠道，选模保存失败也不把已添加报成刷新失败", async () => {
+		const f = fixture({
+			nugModelsGrouped: [{ providerId: "new", models: [{ id: "channel:chat" }] }],
+		});
+		const notices: (string | null)[] = [];
+		f.deps.onInitialModel = (model) => notices.push(model);
+		const save = f.deps.updateSettings;
+		let attempted: unknown;
+		f.deps.updateSettings = async (payload) => {
+			if (!payload.agent) return save(payload);
+			attempted = payload.agent;
+			throw new Error("保存失败");
+		};
+		const result = await createProviderAndRefresh(
+			"new",
+			{ ...draft, protocol: "nug" },
+			emptyLocal(),
+			f.deps,
+		);
+		expect(attempted).toEqual({
+			defaultModel: "example:channel:chat",
+			summaryModel: "example:channel:chat",
+		});
+		expect(result).toEqual({ providerId: "new" });
+		expect(notices).toEqual([null]);
+	});
+});
+
 describe("createProviderAndRefresh", () => {
 	for (const protocol of [
 		"openai-responses",
