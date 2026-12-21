@@ -66,6 +66,7 @@ import { startEventLoopMonitor } from "./lib/event-loop-monitor";
 import { hotOnce, hotSafe } from "./lib/hot-safe";
 import { rebindHttpListener } from "./lib/http-listener-rebind";
 import { logger } from "./lib/logger";
+import { BUILD_PRODUCT } from "./lib/version";
 import {
 	createManagerRebindCoordinator,
 	isListenerPortConflict,

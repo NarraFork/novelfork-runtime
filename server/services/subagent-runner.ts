@@ -17,7 +17,7 @@ import {
 } from "../lib/settings";
 import { runDeadlineAt } from "../lib/validators/runtime-registration";
 import { broadcastToNarrator } from "../websocket/narrator-ws";
-import { compileDelegationPolicy } from "./agent-runtime/policy";
+import { BUILTIN_DELEGATION_TEMPLATES, compileDelegationPolicy } from "./agent-runtime/policy";
 import { getRuntimePublicationService } from "./agent-runtime/publication";
 import { controlRun, startNarratorRun } from "./agent-runtime/run";
 import { backgroundTaskService } from "./background-task-service";

@@ -710,6 +710,66 @@ describe("hash-based migration self-heal", () => {
 	const TOOL_CONTINUATIONS_WHEN = 1785577123506; // 0005_friendly_captain_midlands
 	const TERMINAL_VIEW_STATE_REBUILD_WHEN = 1785577123506;
 
+	function externalMigrationFixtureWithTrailingMarker(): {
+		folder: string;
+		cleanup: () => void;
+	} {
+		const externalMigrationsRoot = process.env.NARRAFORK_MIGRATIONS_DIR?.trim();
+		if (!externalMigrationsRoot) {
+			throw new Error(
+				"NARRAFORK_MIGRATIONS_DIR is required to replay the external Runtime migration assets",
+			);
+		}
+
+		const temporaryRoot = mkdtempSync(join(tmpdir(), "narrafork-migrations-self-heal-"));
+		const folder = join(temporaryRoot, "drizzle");
+		cpSync(externalMigrationsRoot, folder, { recursive: true });
+
+		const journalPath = join(folder, "meta", "_journal.json");
+		const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
+			entries: Array<{
+				idx: number;
+				version: string;
+				when: number;
+				tag: string;
+				breakpoints: boolean;
+			}>;
+		};
+		journal.entries.push({
+			idx: journal.entries.length,
+			version: "6",
+			when: TERMINAL_VIEW_STATE_REBUILD_WHEN + 1,
+			tag: "0006_hash_self_heal_test_marker",
+			breakpoints: true,
+		});
+		writeFileSync(journalPath, `${JSON.stringify(journal, null, 2)}\n`);
+		writeFileSync(
+			join(folder, "0006_hash_self_heal_test_marker.sql"),
+			"CREATE TABLE `hash_self_heal_test_marker` (`id` integer PRIMARY KEY NOT NULL);\n",
+		);
+
+		return {
+			folder,
+			cleanup: () => rmSync(temporaryRoot, { recursive: true, force: true }),
+		};
+	}
+
+	async function migratedDatabaseWithTerminalViewState(): Promise<Database> {
+		const database = new Database(":memory:");
+		await runMigrations(database);
+		database.run("PRAGMA foreign_keys = ON");
+		database.run(
+			"INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+			["user-1", "alice", "hash", "now"],
+		);
+		database.run("INSERT INTO terminal_view_state (id, user_id, updated_at) VALUES (?, ?, ?)", [
+			"view-user",
+			"user-1",
+			"now",
+		]);
+		return database;
+	}
+
 	function crlfMigrationsFolder(): string {
 		// Fork layer: runMigrations reads NARRAFORK_MIGRATIONS_DIR, then runtime-migrations/, so the
 		// CRLF copy must come from that same journal for the two ledgers to be comparable.
@@ -871,9 +931,16 @@ describe("hash-based migration self-heal", () => {
 		expect(hashCount(sqlite)).toBe(before);
 	});
 
-	test("does NOT re-run a destructive migration whose target table already exists (dirty hole)", async () => {
-		sqlite = await migratedDatabase();
-		sqlite.run("PRAGMA foreign_keys = ON");
+	test("does NOT re-run the real external terminal_view_state rebuild after its hash becomes a historical hole", async () => {
+		// The tracked destructive migration is currently last. Add one test-only trailing entry
+		// to a temporary copy of the real external assets, so deleting 0005 creates a true
+		// historical hole without adding a production migration just for this assertion.
+		const fixture = externalMigrationFixtureWithTrailingMarker();
+		const priorMigrationsDirectory = process.env.NARRAFORK_MIGRATIONS_DIR;
+		process.env.NARRAFORK_MIGRATIONS_DIR = fixture.folder;
+		try {
+			sqlite = await migratedDatabaseWithTerminalViewState();
+			expect(tableExists(sqlite, "hash_self_heal_test_marker")).toBe(true);
 
 			const removedHash = migrationHashByWhen(sqlite, TERMINAL_VIEW_STATE_REBUILD_WHEN);
 			expect(removedHash).toBeDefined();
@@ -1177,7 +1244,7 @@ describe("narrator visibility backfill (real migration replay)", () => {
 	 */
 	let preAclBytes: Uint8Array | undefined;
 
-	function preAclTemplate(): Uint8Array {
+	async function preAclTemplate(): Promise<Uint8Array> {
 		if (preAclBytes) return preAclBytes;
 		const database = new Database(":memory:");
 		const fixture = runtimeMigrationFixture(9);
@@ -1192,7 +1259,7 @@ describe("narrator visibility backfill (real migration replay)", () => {
 	}
 
 	async function databaseBeforeNarratorVisibility(): Promise<Database> {
-		const database = Database.deserialize(preAclTemplate());
+		const database = Database.deserialize(await preAclTemplate());
 		database.run("INSERT INTO narrators (id, created_at, updated_at) VALUES (?, ?, ?)", [
 			"narrator-legacy",
 			"now",

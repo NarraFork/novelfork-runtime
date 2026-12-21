@@ -7188,8 +7188,8 @@ async function reExecuteDeniedToolCallUnlocked(
 							// A review child's Bash stays under the read-only ceiling in the permission
 							// gate; the default-off gate does not also starve it (see the live loop).
 							if (narrator.subagentType === "review" && tool.name === "Bash") return true;
-							const parentLoaded = parentNarratorId
-								? activeNarrators.get(parentNarratorId)?._enabledOptionalTools
+							const parentLoaded = narrator.parentNarratorId
+								? activeNarrators.get(narrator.parentNarratorId)?._enabledOptionalTools
 								: undefined;
 							return subagentMayUseDefaultOffTool(tool.name, parentLoaded ?? new Set<string>());
 						}
