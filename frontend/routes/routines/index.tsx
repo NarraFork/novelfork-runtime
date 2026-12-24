@@ -1650,10 +1650,7 @@ const emptyDraft: SubagentDraft = {
 
 function CustomSubagentsTab() {
 	const hostSubagentTools = useSettingsHostExtension()?.subagentTools ?? [];
-	const availableSubagentTools = [
-		...BUILTIN_SUBAGENT_TOOLS,
-		...hostSubagentTools.filter((tool) => !BUILTIN_SUBAGENT_TOOLS.includes(tool)),
-	];
+	const [scopeFilter, setScopeFilter] = useState<"all" | "global" | "product">("all");
 	const { t } = useTranslation("routines");
 	const { data: subagents, isLoading } = useCustomSubagents();
 	const createMutation = useCreateCustomSubagent();
@@ -1669,6 +1666,17 @@ function CustomSubagentsTab() {
 	const [deleteTarget, setDeleteTarget] = useState("");
 	const [viewTarget, setViewTarget] = useState<CustomSubagentDef | null>(null);
 
+	// 合并内置工具、宿主贡献工具与当前草稿里已勾选的工具（避免复制带额外工具的白名单时被悄悄丢失）
+	const availableSubagentTools = Array.from(
+		new Set([...BUILTIN_SUBAGENT_TOOLS, ...hostSubagentTools, ...draft.customTools]),
+	);
+
+	const filteredSubagents = (subagents ?? []).filter((sa) => {
+		if (scopeFilter === "global") return sa.source !== "product";
+		if (scopeFilter === "product") return sa.source === "product";
+		return true;
+	});
+
 	const handleCreate = useCallback(() => {
 		setEditingName(null);
 		setDraft(emptyDraft);
@@ -1683,7 +1691,7 @@ function CustomSubagentsTab() {
 		[openView],
 	);
 
-	/** Clone a (possibly read-only) definition into the create form as a draft. */
+	/** Clone a (possibly read-only) definition into the create form as a draft, preserving its full tool whitelist. */
 	const handleCopy = useCallback(
 		(sa: CustomSubagentDef) => {
 			setEditingName(null);
@@ -1691,7 +1699,7 @@ function CustomSubagentsTab() {
 				name: `${sa.name}-custom`,
 				description: sa.description,
 				toolAccess: sa.toolAccess,
-				customTools: sa.customTools,
+				customTools: Array.from(new Set(sa.customTools ?? [])),
 				defaultModel: sa.defaultModel,
 				prompt: sa.prompt,
 			});
@@ -1754,18 +1762,30 @@ function CustomSubagentsTab() {
 
 	return (
 		<Stack>
-			<Group justify="space-between">
-				<Text size="sm" c="dimmed" style={{ flex: 1 }}>
+			<Group justify="space-between" wrap="wrap" gap="xs">
+				<Text size="sm" c="dimmed" style={{ flex: 1, minWidth: 200 }}>
 					{t("customSubagentsDesc")}
 				</Text>
-				<Button
-					size="xs"
-					variant="light"
-					leftSection={<IconPlus size={14} />}
-					onClick={handleCreate}
-				>
-					{t("createSubagent")}
-				</Button>
+				<Group gap="xs">
+					<SegmentedControl
+						size="xs"
+						value={scopeFilter}
+						onChange={(v) => setScopeFilter(v as "all" | "global" | "product")}
+						data={[
+							{ value: "all", label: "全部" },
+							{ value: "global", label: "全局自定义" },
+							{ value: "product", label: "产品预设" },
+						]}
+					/>
+					<Button
+						size="xs"
+						variant="light"
+						leftSection={<IconPlus size={14} />}
+						onClick={handleCreate}
+					>
+						{t("createSubagent")}
+					</Button>
+				</Group>
 			</Group>
 
 			{isLoading && (
@@ -1774,13 +1794,13 @@ function CustomSubagentsTab() {
 				</Text>
 			)}
 
-			{!isLoading && (!subagents || subagents.length === 0) && (
+			{!isLoading && filteredSubagents.length === 0 && (
 				<Text size="sm" c="dimmed">
 					{t("noCustomSubagents")}
 				</Text>
 			)}
 
-			{subagents?.map((sa) => (
+			{filteredSubagents.map((sa) => (
 				<Paper key={sa.name} withBorder p="sm">
 					<Group justify="space-between" wrap="nowrap">
 						<div style={{ flex: 1, minWidth: 0 }}>

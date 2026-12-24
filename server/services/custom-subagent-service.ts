@@ -221,22 +221,27 @@ export interface LoadCustomSubagentOptions {
 }
 
 /**
- * Load a single subagent definition by name. Resolution order: static product
- * templates, then the product's session-scoped resolver (when a parent narrator
- * is known), then the user's `~/.narrafork/subagents/` files.
+ * Load a single subagent definition by name. Resolution order:
+ * 1. Product's session-scoped resolver (when a parent narrator is known) — allows
+ *    per-book overrides/versions of built-in product templates and book-custom agents;
+ * 2. Static product templates;
+ * 3. The user's `~/.narrafork/subagents/` files.
+ *
+ * Built-in Runtime types (explore/plan/general/worker/review) are intercepted by the caller
+ * before `loadByName`, and `RESERVED_TEMPLATE_NAMES` prevents dynamic overrides of them.
  */
 export async function loadByName(
 	name: string,
 	options: LoadCustomSubagentOptions = {},
 ): Promise<CustomSubagentDef | null> {
-	const product = findProductTemplate(name);
-	if (product) return productTemplateDef(product);
 	const dynamic = await resolveDynamicProductSubagentTemplate(
 		options.parentNarratorId,
 		name,
 		RESERVED_TEMPLATE_NAMES,
 	);
 	if (dynamic) return productTemplateDef(dynamic);
+	const product = findProductTemplate(name);
+	if (product) return productTemplateDef(product);
 	return loadUserDefByName(name);
 }
 

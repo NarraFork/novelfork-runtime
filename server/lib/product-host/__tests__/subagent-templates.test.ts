@@ -210,7 +210,7 @@ describe("session-scoped product subagent templates", () => {
 		});
 	});
 
-	test("a static product template still wins over the dynamic resolver", async () => {
+	test("a session-scoped dynamic override wins over a static product template when parent narrator is known", async () => {
 		registerRuntimeProductIntegration({
 			id: "vendor",
 			subagentTemplates: () => [template()],
@@ -219,7 +219,10 @@ describe("session-scoped product subagent templates", () => {
 			),
 		});
 		const loaded = await customSubagentService.loadByName("nf-writer", { parentNarratorId: "nar-leader" });
-		expect(loaded?.prompt).toBe("You draft prose.");
+		expect(loaded?.prompt).toBe("Draft for this book only.");
+		// Without parentNarratorId (or when resolver returns null), static product template still serves.
+		const fallback = await customSubagentService.loadByName("nf-writer");
+		expect(fallback?.prompt).toBe("You draft prose.");
 	});
 
 	test("no parent narrator skips the resolver and falls through to the user file", async () => {
