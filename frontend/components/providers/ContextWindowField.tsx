@@ -37,17 +37,22 @@ export function ContextWindowField({ modelValue }: ContextWindowFieldProps) {
 	const window = data?.effective.contextWindow;
 	return (
 		<>
-			{isLoading ? (
-				<Loader size={12} />
-			) : (
-				<Tooltip
-					label={
-						window
-							? `${t("catalog.field.contextWindow")}: ${formatLocaleNumber(window.value)} · ${t(`catalog.origin.${window.origin}`)}`
-							: t("catalog.field.contextWindow")
-					}
+			{/* 模型目录批量返回时只更新按钮内容，不在每行查询通知中逐个挂载 Tooltip 的 Portal。 */}
+			<Tooltip
+				label={
+					window
+						? `${t("catalog.field.contextWindow")}: ${formatLocaleNumber(window.value)} · ${t(`catalog.origin.${window.origin}`)}`
+						: t("catalog.field.contextWindow")
+				}
+			>
+				<UnstyledButton
+					disabled={isLoading}
+					onClick={() => setOpened(true)}
+					aria-label={t("catalog.edit")}
 				>
-					<UnstyledButton onClick={() => setOpened(true)} aria-label={t("catalog.edit")}>
+					{isLoading ? (
+						<Loader size={12} />
+					) : (
 						<Badge
 							size="sm"
 							variant="light"
@@ -56,9 +61,9 @@ export function ContextWindowField({ modelValue }: ContextWindowFieldProps) {
 						>
 							{window ? formatWindow(window.value) : "—"}
 						</Badge>
-					</UnstyledButton>
-				</Tooltip>
-			)}
+					)}
+				</UnstyledButton>
+			</Tooltip>
 			{opened && (
 				<ModelOverrideEditor model={modelValue} opened={opened} onClose={() => setOpened(false)} />
 			)}
