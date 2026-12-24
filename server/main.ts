@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { extname, resolve } from "node:path";
+import { extname, resolve, sep } from "node:path";
 // Relative rather than `@frontend/*`: `bun build` (used for the compiled binary) does not
 // resolve the tsconfig alias, and this module is dependency-free string constants, so it adds
 // nothing but the literals to the server bundle.
@@ -416,17 +416,24 @@ const isProd = isCompiledBinary || process.env.NODE_ENV === "production" || hasF
 // MIME type lookup for embedded static files
 const MIME_TYPES: Record<string, string> = {
 	".html": "text/html; charset=utf-8",
+	".htm": "text/html; charset=utf-8",
 	".js": "text/javascript; charset=utf-8",
 	".mjs": "text/javascript; charset=utf-8",
 	".css": "text/css; charset=utf-8",
 	".json": "application/json; charset=utf-8",
+	".xml": "application/xml; charset=utf-8",
 	".svg": "image/svg+xml",
 	".png": "image/png",
+	".jpg": "image/jpeg",
+	".jpeg": "image/jpeg",
+	".gif": "image/gif",
+	".webp": "image/webp",
 	".ico": "image/x-icon",
 	".webmanifest": "application/manifest+json",
 	".woff2": "font/woff2",
 	".woff": "font/woff",
 	".ttf": "font/ttf",
+	".wasm": "application/wasm",
 	".txt": "text/plain; charset=utf-8",
 	".map": "application/json",
 };
@@ -456,6 +463,7 @@ const NO_CACHE_FRONTEND_PATHS = new Set([
 
 function getFrontendCacheControl(path: string): string {
 	if (path.startsWith("/assets/")) return "public, max-age=31536000, immutable";
+	if (path === "/drawio" || path.startsWith("/drawio/")) return "no-cache";
 	if (NO_CACHE_FRONTEND_PATHS.has(path)) return "no-cache";
 	return "public, max-age=3600";
 }
@@ -550,16 +558,18 @@ if (isProd) {
 					return next();
 				}
 
-				const filePath = embeddedAssets[c.req.path];
+				const requestPath =
+					c.req.path === "/drawio" || c.req.path === "/drawio/" ? "/drawio/index.html" : c.req.path;
+				const filePath = embeddedAssets[requestPath];
 				if (filePath) {
-					const branded = await serveBrandedManifest(c.req.path, filePath);
+					const branded = await serveBrandedManifest(requestPath, filePath);
 					if (branded) return branded;
 					const blob = Bun.file(filePath);
-					const mime = MIME_TYPES[extname(c.req.path)] ?? "application/octet-stream";
+					const mime = MIME_TYPES[extname(requestPath).toLowerCase()] ?? "application/octet-stream";
 					return new Response(blob, {
 						headers: {
 							"Content-Type": mime,
-							"Cache-Control": getFrontendCacheControl(c.req.path),
+							"Cache-Control": getFrontendCacheControl(requestPath),
 						},
 					});
 				}
@@ -591,23 +601,25 @@ if (isProd) {
 				return next();
 			}
 
-			const filePath = resolve(staticDir, `.${c.req.path}`);
+			const requestPath =
+				c.req.path === "/drawio" || c.req.path === "/drawio/" ? "/drawio/index.html" : c.req.path;
+			const filePath = resolve(staticDir, `.${requestPath}`);
 			// Security: ensure resolved path is within staticDir
-			if (!filePath.startsWith(staticDir)) {
+			if (filePath !== staticDir && !filePath.startsWith(staticDir + sep)) {
 				return next();
 			}
 
-			const branded = await serveBrandedManifest(c.req.path, filePath);
+			const branded = await serveBrandedManifest(requestPath, filePath);
 			if (branded) return branded;
 
 			const file = Bun.file(filePath);
 			if (await file.exists()) {
-				const ext = extname(c.req.path);
+				const ext = extname(requestPath).toLowerCase();
 				const mime = MIME_TYPES[ext] ?? "application/octet-stream";
 				return new Response(file, {
 					headers: {
 						"Content-Type": mime,
-						"Cache-Control": getFrontendCacheControl(c.req.path),
+						"Cache-Control": getFrontendCacheControl(requestPath),
 					},
 				});
 			}
